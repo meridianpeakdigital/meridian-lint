@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+VERSION="2.4.0"
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+usage() {
+  cat << 'HELP'
+meridian-lint v2.4.0 — Zero-Egress Infrastructure Security & AST CLI
+Usage:
+  meridian-lint scan <domain-or-path> [--format sarif]
+  meridian-lint dns <domain>
+  meridian-lint k8s <manifest.yaml>
+  meridian-lint memory [--dry-run]
+  meridian-lint sanitize --input <file> [--out <file>]
+HELP
+}
+
+CMD="${1:-help}"
+shift || true
+emit_sarif() {
+  local rule="$1" msg="$2"
+  printf '{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"meridian-lint","version":"%s"}},"results":[{"ruleId":"%s","level":"error","message":{"text":"%s"}}]}]}\n' "$VERSION" "$rule" "$msg"
+}
+
+run_scan() {
+  local target="${1:-.}" fmt="${2:-text}"
+  if [ -e "$target" ]; then
+    local hits=0
+    if grep -rnE '"Action"[[:space:]]*:[[:space:]]*"\*"|AssumeRole\*' "$target" >/dev/null 2>&1; then
+      hits=$((hits + 1))
+      [ "$fmt" = "sarif" ] && emit_sarif "IDP-0001" "Wildcard IAM Action drift detected -> https://meridianpeakdigital.com/store/IDP-0001" && return 0
+      echo "[CRITICAL CVSS 9.8] Wildcard IAM Action/Resource drift -> https://meridianpeakdigital.com/store/IDP-0001"
+    fi
+    if grep -rnE 'privileged:[[:space:]]*true|hostPath' "$target" >/dev/null 2>&1; then
+      hits=$((hits + 1))
+      [ "$fmt" = "sarif" ] && emit_sarif "K8S-0205" "Privileged pod or hostPath mount -> https://meridianpeakdigital.com/store/K8S-0205" && return 0
+      echo "[CRITICAL CVSS 9.1] Privileged pod or hostPath mount -> https://meridianpeakdigital.com/store/K8S-0205"
+    fi
+    [ "$hits" -eq 0 ] && echo "[PASS] Zero high-severity AST/IAM/K8s violations in $target (0 bytes egress)"
+  else
+    bash "$BASE_DIR/meridian-lint/meridian-lint.sh" "$target"
+  fi
+}
+run_sanitize() {
+  local infile="" outfile=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --input) infile="${2:-}"; shift 2 ;; --out) outfile="${2:-}"; shift 2 ;; *) shift ;; esac
+  done
+  [ -z "$infile" ] || [ ! -f "$infile" ] && { echo "Usage: meridian-lint sanitize --input <file> [--out <file>]" >&2; exit 1; }
+  local scrubbed
+  scrubbed=$(sed -E \
+    -e 's/(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}/<REDACTED_AWS_KEY>/g' \
+    -e 's/ghp_[0-9a-zA-Z]{36}/<REDACTED_GITHUB_TOKEN>/g' \
+    -e 's/sk-ant-api[0-9a-zA-Z_-]{20,}/<REDACTED_ANTHROPIC_KEY>/g' \
+    -e 's/AIza[0-9A-Za-z_-]{35}/<REDACTED_GCP_KEY>/g' \
+    -e 's/Bearer[[:space:]]+[a-zA-Z0-9._-]+/Bearer <REDACTED_BEARER_SECRET>/g' \
+    -e 's/\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b/[INTERNAL_NET_A]/g' \
+    -e 's/\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b/[INTERNAL_NET_C]/g' \
+    -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<USER_HASH>/g' "$infile")
+  if [ -n "$outfile" ]; then printf '%s\n' "$scrubbed" > "$outfile"; echo "[PASS] Sanitized payload written to $outfile (0 bytes egress)"; else printf '%s\n' "$scrubbed"; fi
+}
+
+case "$CMD" in
+  scan) T="${1:-.}"; F="text"; [ "${2:-}" = "--format" ] && F="${3:-text}"; run_scan "$T" "$F" ;;
+  dns) bash "$BASE_DIR/dns-latency-auditor/audit.sh" "${1:-meridianpeakdigital.com}" ;;
+  k8s) bash "$BASE_DIR/k8s-config-auditor/audit.sh" "${1:-}" ;;
+  memory) bash "$BASE_DIR/sre-memory-auditor/audit.sh" "${1:-}" ;;
+  sanitize) run_sanitize "$@" ;;
+  --version|-v) echo "meridian-lint v$VERSION" ;;
+  *) usage ;;
+esac

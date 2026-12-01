@@ -66,8 +66,8 @@ echo -e "${BLUE}${BOLD}=========================================================
 echo -e " Unbounded resources or root escalation permit container breakout vulnerabilities."
 echo -e ""
 echo -e " ${BOLD}[REMEDIATION RUNBOOK AVAILABLE]${NC}"
-echo -e " SKU: ${YELLOW}SKU-K8S-0142${NC} | Kubernetes Pod Security Standards & RBAC Hardening"
-echo -e " Direct Fix Runbook: ${BLUE}https://meridianpeakdigital.com/runbooks/SKU-K8S-0142${NC}"
+echo -e " SKU: ${YELLOW}K8S-0001${NC} | Kubernetes Pod Security Standards & RBAC Hardening"
+echo -e " Direct Fix Runbook: ${BLUE}https://meridianpeakdigital.com/store/K8S-0001${NC}"
 echo -e " Full Architectural Audit: ${BLUE}https://meridianpeakdigital.com/assessments/k8s-security${NC}"
 echo -e "${BLUE}${BOLD}======================================================================${NC}
 "

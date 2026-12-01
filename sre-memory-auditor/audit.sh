@@ -40,7 +40,7 @@ echo -e "${YELLOW}--------------------------------------------------------------
 echo -e "${YELLOW}DIAGNOSTIC STATUS & REMEDIATION VECTOR${NC}"
 echo -e "${YELLOW}--------------------------------------------------------------------------------${NC}"
 echo -e "Target Root Cause: Kernel slab fragmentation, OOM killer triggers, and swap churn."
-echo -e "Remediation SKU:   ${GREEN}LIN-0412 (£95 ex. VAT)${NC}"
+echo -e "Remediation SKU:   ${GREEN}LIN-0412 (£165 ex. VAT)${NC}"
 echo -e "Production Title:  Low-Level Linux/eBPF Memory Leak & Kernel Slab Triage Runbook"
 echo -e "Direct Funnel URL: ${CYAN}https://meridianpeakdigital.com/store/LIN-0412${NC}"
 echo -e "${CYAN}================================================================================${NC}"

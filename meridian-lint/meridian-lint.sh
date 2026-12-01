@@ -36,4 +36,4 @@ fi
 
 echo "--------------------------------------------------------"
 echo "[i] Scan complete."
-echo "For automated remediation: https://meridianpeakdigital.com/store"
+echo "For automated remediation: https://meridianpeakdigital.com/store/TLS-0001"

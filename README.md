@@ -2,6 +2,14 @@
 
 Local stdio **MCP server** and security linting CLI implemented in this repository. The MCP server ([`mcp_server.py`](mcp_server.py)) uses only Python's standard library (`json`, `re`, `sys`) and performs zero network requests.
 
+[![meridian-lint MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint/badges/score.svg)](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint)
+
+## Glama MCP Listing
+
+[![meridian-lint MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint/badges/card.svg)](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint)
+
+Inspect discovered tools, schema, and browser test sandbox on [Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint).
+
 ## Repository Structure
 
 | Path | Description |

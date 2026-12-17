@@ -1,6 +1,6 @@
-# Meridian Peak Digital — Weekly CISA KEV & `meridian-lint v2.8.0` Release Broadcast (15/12/2026)
+# Meridian Peak Digital — Weekly CISA KEV & `meridian-lint v2.8.1` Release Broadcast (15/12/2026)
 
-## `meridian-lint v2.8.0` — 6-Task Zero-Egress Security CLI & Native MCP Server
+## `meridian-lint v2.8.1` — 6-Task Zero-Egress Security CLI & Native MCP Server
 - **Install via Homebrew:** `brew install meridianpeakdigital/tap/meridian-lint`
 - **Run Rootless Container:** `docker run --rm -v $(pwd):/workspace:ro ghcr.io/meridianpeakdigital/lint:latest drift /workspace`
 - **Connect via MCP (`--mcp`):** `meridian_scan_drift`, `meridian_analyze_patches`, `meridian_sanitize_telemetry`, `meridian_verify_wipe`

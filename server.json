@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.meridianpeakdigital/meridian-lint",
+  "description": "Zero-egress CLI & MCP server for IaC/IAM drift, KEV checks, SBOMs, redaction & NIST 800-88 wipes.",
+  "version": "2.8.1",
+  "websiteUrl": "https://meridianpeakdigital.com/tools/meridian-lint",
+  "repository": {
+    "url": "https://github.com/meridianpeakdigital/meridian-lint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/meridianpeakdigital/lint:2.8.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--mcp"
+        }
+      ]
+    }
+  ]
+}

@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.0 (Python stdlib only)."""
 
+import base64
 import json
 import re
 import sys
 
-SERVER_NAME = "meridian-lint"
-SERVER_VERSION = "2.8.2"
+SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
+SERVER_VERSION = "2.9.0"
 PROTOCOL_VERSION = "2024-11-05"
+INSTRUCTIONS = (
+    "Zero-egress local security diagnostics. Use meridian_scan_drift for IaC/IAM/K8s/network "
+    "config drift, meridian_analyze_patches for package/tag/supply-chain risk, "
+    "meridian_sanitize_telemetry to redact secrets/PII/RFC1918 IPs before sharing logs, "
+    "and meridian_verify_wipe to validate NIST SP 800-88 / IEEE 2883 erasure attestations."
+)
 
 TOOLS = [
     {
         "name": "meridian_scan_drift",
-        "description": "Zero-egress IaC, IAM, Kubernetes, and TLS drift analyzer.",
+        "description": "Zero-egress IaC, IAM, Kubernetes, and network drift analyzer.",
         "inputSchema": {
             "type": "object",
             "properties": {"snippet": {"type": "string"}},
@@ -21,7 +28,7 @@ TOOLS = [
     },
     {
         "name": "meridian_analyze_patches",
-        "description": "Checks dependency/container snippets for CVSS>=9.0 & unpinned tag risks.",
+        "description": "Checks dependency/container tags and supply-chain install risks.",
         "inputSchema": {
             "type": "object",
             "properties": {"snippet": {"type": "string"}},
@@ -30,7 +37,7 @@ TOOLS = [
     },
     {
         "name": "meridian_sanitize_telemetry",
-        "description": "Locally redacts cloud keys, bearer tokens, and RFC1918 IPs.",
+        "description": "Locally redacts cloud/API/PAT/Slack tokens, emails, base64 keys, & IPs.",
         "inputSchema": {
             "type": "object",
             "properties": {"text": {"type": "string"}},
@@ -39,7 +46,7 @@ TOOLS = [
     },
     {
         "name": "meridian_verify_wipe",
-        "description": "Validates NIST SP 800-88 Rev. 2 / IEEE 2883 media erasure logs.",
+        "description": "Fail-closed validator for NIST SP 800-88 Rev. 2 / IEEE 2883 wipe logs.",
         "inputSchema": {
             "type": "object",
             "properties": {"log_text": {"type": "string"}},
@@ -48,60 +55,117 @@ TOOLS = [
     },
 ]
 
-AWS_KEY_RE = re.compile(r"([A]KIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}")
-GH_TOKEN_RE = re.compile(r"g[h]p_[0-9a-zA-Z]{36}")
-ANTHROPIC_KEY_RE = re.compile(r"sk-[a]nt-api[0-9a-zA-Z_-]{20,}")
-BEARER_RE = re.compile(r"Bearer\s+[a-zA-Z0-9._-]+")
+RAW_SECRET_PATTERNS = [
+    (re.compile(r"\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+    (re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"), "<REDACTED_GITHUB_TOKEN>"),
+    (re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}\b"), "<REDACTED_GITHUB_TOKEN>"),
+    (re.compile(r"\bsk-ant-[0-9A-Za-z_-]{16,}\b"), "<REDACTED_ANTHROPIC_KEY>"),
+    (re.compile(r"\bsk-(?:proj|svcacct|org)-[0-9A-Za-z_-]{16,}\b"), "<REDACTED_API_KEY>"),
+    (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"), "<REDACTED_SLACK_TOKEN>"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer <REDACTED_BEARER_SECRET>"),
+]
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RFC1918_RE = re.compile(
     r"\b(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
 )
-WIPE_RE = re.compile(r"800-88|2883|Cryptographic Erase|Purge", re.I)
-DRIFT_PATCH_RE = re.compile(
-    r'Action\W*:\W*\*|actions?\s*=\s*\[\s*["\']?\*["\']?'
-    r'|AssumeRole\*'
-    r'|acl\s*=\s*["\']?public-read(?:-write)?["\']?'
-    r'|privileged\s*[:=]\s*true'
-    r'|allowPrivilegeEscalation\s*[:=]\s*true'
-    r'|hostPath|:latest\b|0\.0\.0\.0/0'
-    r'|openssl[\s:=_-]*1\.|log4j|xz-utils',
+B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])")
+WIPE_POS_RE = re.compile(r"800-88|2883|cryptographic\s+erase|\bpurge\b|saniti[sz]ed", re.I)
+WIPE_ZERO_OK_RE = re.compile(
+    r"\b(?:0|no|zero)\s+(?:errors?|failures?|failed|warnings?)\b"
+    r"|\b(?:errors?|failures?|failed)\s*[:=]\s*0\b",
+    re.I,
+)
+WIPE_NEG_RE = re.compile(
+    r"\b(?:fail(?:ed|ure|ing)?|error(?:s)?|abort(?:ed|ing)?|cancel(?:led|ed)?|"
+    r"incomplete|denied|skip(?:ped)?|timeout|timed\s+out|unverified|missing|"
+    r"unable|invalid|partial|corrupt(?:ed)?|refused|no\s+purge)\b",
     re.I,
 )
 
+DRIFT_RULES = [
+    ("DRIFT-IAM-001", "HIGH", re.compile(
+        r'Action\W*:\W*\*|actions?\s*=\s*\[\s*["\']?\*["\']?|AssumeRole\*', re.I
+    ), "Replace wildcard IAM actions with explicit least-privilege verbs.", "/store/?domain=01"),
+    ("DRIFT-S3-001", "HIGH", re.compile(
+        r'acl\s*[:=]\s*["\']?public-read(?:-write)?["\']?', re.I
+    ), "Disable public bucket ACLs and enforce S3 Block Public Access.", "/store/?domain=13"),
+    ("DRIFT-K8S-001", "CRITICAL", re.compile(
+        r"privileged\s*[:=]\s*true|allowPrivilegeEscalation\s*[:=]\s*true|hostPath", re.I
+    ), "Drop privileged/hostPath flags and enforce Pod Security restricted.", "/store/?domain=09"),
+    ("DRIFT-NET-001", "MEDIUM", re.compile(r"0\.0\.0\.0/0"),
+     "Scope ingress CIDRs to explicit corporate or VPN ranges.", "/store/?domain=06"),
+]
+
+PATCH_RULES = [
+    ("PATCH-TAG-001", "MEDIUM", re.compile(r":latest\b", re.I),
+     "Pin container images to immutable SHA-256 digests.", "/store/packs"),
+    ("PATCH-CVE-001", "CRITICAL", re.compile(r"openssl[\s:=_-]*1\.|log4j|xz-utils", re.I),
+     "Upgrade affected runtime/library and verify SBOM hashes.", "/tools/cve-edge-radar"),
+    ("PATCH-EOL-001", "HIGH", re.compile(
+        r"alpine:3\.1[0-8]\b|python:3\.[0-9]\b|node:(?:1[0-6]|18)\b", re.I
+    ), "Move off EOL base images to a supported LTS release.", "/tools/cve-edge-radar"),
+    ("PATCH-SUPPLY-001", "HIGH", re.compile(r"curl[^|\n]+\|\s*(?:ba)?sh", re.I),
+     "Download, verify SHA-256/signature, then execute locally.", "/store/?domain=08"),
+]
+
+
+def _redact_b64(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    norm = tok.replace("-", "+").replace("_", "/")
+    pad = "=" * ((4 - len(norm) % 4) % 4)
+    try:
+        decoded = base64.b64decode(norm + pad, validate=False).decode("utf-8", errors="ignore")
+    except Exception:
+        return tok
+    if any(rx.search(decoded) for rx, _ in RAW_SECRET_PATTERNS):
+        return "<REDACTED_BASE64_SECRET>"
+    return tok
+
 
 def sanitize_telemetry(text: str) -> str:
-    t = AWS_KEY_RE.sub("<REDACTED_AWS_KEY>", text)
-    t = GH_TOKEN_RE.sub("<REDACTED_GITHUB_TOKEN>", t)
-    t = ANTHROPIC_KEY_RE.sub("<REDACTED_ANTHROPIC_KEY>", t)
-    t = BEARER_RE.sub("Bearer <REDACTED_BEARER_SECRET>", t)
-    return RFC1918_RE.sub("[INTERNAL_NET]", t)
+    out = text
+    for rx, repl in RAW_SECRET_PATTERNS:
+        out = rx.sub(repl, out)
+    out = B64_RE.sub(_redact_b64, out)
+    out = EMAIL_RE.sub("<REDACTED_EMAIL>", out)
+    return RFC1918_RE.sub("[INTERNAL_NET]", out)
 
 
 def verify_wipe(log_text: str) -> str:
-    if WIPE_RE.search(log_text):
-        return "[PASS] NIST SP 800-88 / IEEE 2883 verified"
-    return "[FAIL] Missing purge attestation -> https://meridianpeakdigital.com"
+    raw = (log_text or "").strip()
+    if not raw:
+        return "[FAIL] Empty erasure log."
+    cleaned = WIPE_ZERO_OK_RE.sub("", raw)
+    if neg := WIPE_NEG_RE.search(cleaned):
+        return f"[FAIL] Erasure log indicates error/incomplete state ('{neg.group(0)}')."
+    if WIPE_POS_RE.search(raw):
+        return "[PASS] NIST SP 800-88 / IEEE 2883 erasure indicators verified (0 errors)."
+    return "[FAIL] Missing NIST SP 800-88 / IEEE 2883 purge attestation."
 
 
-def scan_snippet(snippet: str) -> str:
-    if DRIFT_PATCH_RE.search(snippet):
-        return "[FINDING] Policy/patch risk detected -> https://meridianpeakdigital.com/store/IDP-0001"
-    return "[PASS] Zero violations (0 bytes egress)"
+def _eval_rules(kind: str, snippet: str, rules: list) -> str:
+    hits = [
+        f"- [{rid}] {sev}: {fix} (Guide: https://meridianpeakdigital.com{path})"
+        for rid, sev, rx, fix, path in rules
+        if rx.search(snippet)
+    ]
+    if not hits:
+        return f"[PASS] {kind}: zero policy findings (0 bytes egress)."
+    return f"[FINDING] {kind}: {len(hits)} risk(s) detected (0 bytes egress):\n" + "\n".join(hits)
 
 
 def call_tool(name: str, args: dict) -> dict:
     if name == "meridian_sanitize_telemetry":
-        out = sanitize_telemetry(str(args.get("text", "")))
-        return {"content": [{"type": "text", "text": out}]}
+        return {"content": [{"type": "text", "text": sanitize_telemetry(str(args.get("text", "")))}]}
     if name == "meridian_verify_wipe":
-        out = verify_wipe(str(args.get("log_text", "")))
-        return {"content": [{"type": "text", "text": out}]}
-    if name in ("meridian_scan_drift", "meridian_analyze_patches"):
-        out = scan_snippet(str(args.get("snippet", "")))
-        return {"content": [{"type": "text", "text": out}]}
-    return {
-        "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
-        "isError": True,
-    }
+        return {"content": [{"type": "text", "text": verify_wipe(str(args.get("log_text", "")))}]}
+    if name == "meridian_scan_drift":
+        txt = _eval_rules("DRIFT", str(args.get("snippet", "")), DRIFT_RULES)
+        return {"content": [{"type": "text", "text": txt}]}
+    if name == "meridian_analyze_patches":
+        txt = _eval_rules("PATCH", str(args.get("snippet", "")), PATCH_RULES)
+        return {"content": [{"type": "text", "text": txt}]}
+    return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
 
 def write_msg(payload: dict) -> None:
@@ -116,30 +180,40 @@ def main() -> None:
         try:
             req = json.loads(raw)
         except json.JSONDecodeError:
-            write_msg(
-                {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": "Parse error"},
-                }
-            )
+            write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            continue
+        if not isinstance(req, dict):
+            write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             continue
 
         mid = req.get("id")
         method = req.get("method", "")
+        if not isinstance(method, str):
+            write_msg({"jsonrpc": "2.0", "id": mid, "error": {"code": -32600, "message": "Invalid method"}})
+            continue
 
         if method in ("initialize", "server/discover"):
             res = {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                "instructions": INSTRUCTIONS,
                 "tools": TOOLS,
             }
         elif method == "tools/list":
             res = {"tools": TOOLS}
         elif method == "tools/call":
-            params = req.get("params") or {}
-            res = call_tool(params.get("name", ""), params.get("arguments") or {})
+            params = req.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                write_msg({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})
+                continue
+            args = params.get("arguments")
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                write_msg({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "arguments must be an object"}})
+                continue
+            res = call_tool(params["name"], args)
         else:
             if mid is None:
                 continue

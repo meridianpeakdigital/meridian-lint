@@ -1,6 +1,9 @@
-.git
-.github
 .DS_Store
-Dockerfile
-glama.json
-server.json
+.wrangler
+.git
+dist
+__pycache__
+*.pyc
+*.pyo
+*.bak*
+.env

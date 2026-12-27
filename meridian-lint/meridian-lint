@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.8.2"
+VERSION="2.9.0"
+OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
   _ML_DIR="$(cd -P "$(dirname "$_ML_SRC")" && pwd)"
@@ -8,55 +9,337 @@ while [ -L "$_ML_SRC" ]; do
   [[ "$_ML_SRC" != /* ]] && _ML_SRC="$_ML_DIR/$_ML_SRC"
 done
 BASE_DIR="$(cd -P "$(dirname "$_ML_SRC")/.." && pwd)"
+REPO_SCRIPTS="$(cd -P "$BASE_DIR/../.." 2>/dev/null && pwd)/03 Scripts & Pipeline"
+export MPD_SCRUBBER_DIR="${MPD_SCRUBBER_DIR:-$REPO_SCRIPTS}"
 
 resolve_sku() {
-  python3 -c 'import json,os,re,sys,urllib.request
-q,fb_s,fb_t=sys.argv[1].lower(),sys.argv[2],sys.argv[3]
-data=None
-for p in [os.path.expanduser("~/.cache/meridianpeak/sku-routes.json"),os.path.expanduser("~/BUSINESS (local)/05 Storefront & Web/public/sku-routes.json")]:
+  python3 - "$1" "$2" "$3" << 'PYEOF'
+import json, os, re, sys
+q, fb_s, fb_t = sys.argv[1].lower(), sys.argv[2], sys.argv[3]
+data = {"routes": []}
+for p in [
+    os.path.expanduser("~/.cache/meridianpeak/sku-routes.json"),
+    os.path.expanduser("~/BUSINESS (local)/05 Storefront & Web/public/sku-routes.json"),
+]:
     if os.path.isfile(p):
-        try: data=json.load(open(p)); break
-        except Exception: pass
-if data is None:
-    try: data=json.loads(urllib.request.urlopen("https://meridianpeakdigital.com/sku-routes.json",timeout=2).read().decode())
-    except Exception: data={"routes":[]}
-toks=set(re.findall(r"[a-z0-9]{3,}",q))
-best=(0,fb_s,fb_t)
-for r in data.get("routes",[]):
-    sc=len(toks&set(r.get("keywords",[])))*10+(15 if r.get("cve","").lower() in q else 0)
-    if sc>best[0]: best=(sc,r["sku"],r["title"])
-print(f"{best[1]}|{best[2]}|https://meridianpeakdigital.com/store/{best[1]}")' "$1" "$2" "$3"
+        try:
+            data = json.load(open(p, encoding="utf-8"))
+            break
+        except Exception:
+            pass
+toks = set(re.findall(r"[a-z0-9]{3,}", q))
+best = (0, fb_s, fb_t)
+for r in data.get("routes", []):
+    sc = len(toks & set(r.get("keywords", []))) * 10 + (15 if r.get("cve", "").lower() in q else 0)
+    if sc > best[0]:
+        best = (sc, r["sku"], r["title"])
+print(f"{best[1]}|{best[2]}|https://meridianpeakdigital.com/store/{best[1]}")
+PYEOF
 }
 
-emit_sarif() {
-  printf '{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"meridian-lint","version":"%s"}},"results":[{"ruleId":"%s","level":"error","message":{"text":"%s"}}]}]}
-' "$VERSION" "$1" "$2"
+run_check() {
+  local policy="" rule="" target="." fmt="text"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --policy|-p) policy="${2:-}"; shift 2 ;;
+      --rule|-r) rule="${2:-}"; shift 2 ;;
+      --format|-f) fmt="${2:-text}"; shift 2 ;;
+      --target|-t) target="${2:-.}"; shift 2 ;;
+      -*) echo "Unknown flag for check: $1" >&2; exit 2 ;;
+      *) target="$1"; shift ;;
+    esac
+  done
+  if [ -z "$policy" ] || [ ! -f "$policy" ]; then
+    echo "Usage: meridian-lint check --policy <meridian-policy.yaml> [--rule F-xx] [--format text|sarif] [target]" >&2
+    exit 2
+  fi
+  python3 - "$VERSION" "$policy" "$rule" "$target" "$fmt" << 'PYEOF'
+import fnmatch, json, os, re, sys
+from pathlib import Path
+
+ver, pol_path, rule_flt, target, fmt = sys.argv[1:6]
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+
+def strip_comments(line: str) -> str:
+    s = line.lstrip()
+    if s.startswith(("#", "//", "/*", "*")):
+        return ""
+    out, in_s, in_d, esc = [], False, False, False
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            out.append(ch); esc = False; i += 1; continue
+        if ch == "\\":
+            out.append(ch); esc = True; i += 1; continue
+        if ch == "'" and not in_d:
+            in_s = not in_s; out.append(ch); i += 1; continue
+        if ch == '"' and not in_s:
+            in_d = not in_d; out.append(ch); i += 1; continue
+        if not in_s and not in_d:
+            if ch == "#":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "/" and (i == 0 or line[i - 1] != ":"):
+                break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+def parse_policy_yaml(path: str) -> list[dict]:
+    rules, cur, in_assert = [], None, False
+    def _val(raw: str):
+        raw = raw.strip()
+        if raw.startswith(('"', "[", "{")):
+            try:
+                return json.loads(raw)
+            except Exception:
+                return raw.strip('"')
+        return raw.strip("'\"")
+    for raw_ln in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
+            continue
+        m_item = re.match(r"^\s*-\s+id:\s*(.+)$", raw_ln)
+        if m_item:
+            if cur:
+                rules.append(cur)
+            cur = {"id": _val(m_item.group(1)), "assert": {}}
+            in_assert = False
+            continue
+        if cur is None:
+            continue
+        if re.match(r"^\s{4}assert:\s*$", raw_ln):
+            in_assert = True
+            continue
+        m_kv = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*(.*)$", raw_ln)
+        if m_kv:
+            indent, key, val = len(m_kv.group(1)), m_kv.group(2), _val(m_kv.group(3))
+            if in_assert and indent >= 6:
+                cur["assert"][key] = val
+            else:
+                in_assert = False
+                cur[key] = val
+    if cur:
+        rules.append(cur)
+    return rules
+
+rules = parse_policy_yaml(pol_path)
+if rule_flt:
+    rules = [r for r in rules if r.get("id", "").upper() == rule_flt.upper()]
+    if not rules:
+        print(f"[FAIL] Rule {rule_flt} not found in {pol_path}", file=sys.stderr)
+        sys.exit(2)
+
+def iter_files(root_path: str):
+    p = Path(root_path)
+    if p.is_file():
+        yield p
+        return
+    for r, dirs, files in os.walk(p):
+        dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+        for fn in sorted(files):
+            yield Path(r) / fn
+
+all_files = list(iter_files(target))
+violations = []
+for rule in rules:
+    a = rule.get("assert") or {}
+    rx_str = a.get("forbid_regex", "")
+    if not rx_str:
+        continue
+    rx = re.compile(rx_str, re.IGNORECASE)
+    unless_str = a.get("unless_file_regex", "")
+    unless_rx = re.compile(unless_str, re.IGNORECASE) if unless_str else None
+    globs = [g.strip() for g in str(a.get("glob", "*")).split(",") if g.strip()]
+    for fp in all_files:
+        if globs and not any(fnmatch.fnmatch(fp.name, g) for g in globs):
+            continue
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            continue
+        stripped_lines = [(lno, strip_comments(raw_ln)) for lno, raw_ln in enumerate(lines, 1)]
+        if unless_rx and unless_rx.search("\n".join(c for _, c in stripped_lines)):
+            continue
+        for lno, code in stripped_lines:
+            if code and rx.search(code):
+                violations.append({
+                    "ruleId": rule["id"],
+                    "severity": rule.get("severity", "HIGH"),
+                    "cwe": rule.get("cwe", ""),
+                    "advisory_ref": rule.get("advisory_ref", ""),
+                    "file": os.path.relpath(fp, target) if Path(target).is_dir() else fp.name,
+                    "line": lno,
+                    "excerpt": code.strip()[:140],
+                    "message": a.get("message", f"Policy violation on {rule['id']}"),
+                })
+
+if fmt == "sarif":
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "meridian-lint", "version": ver}},
+            "results": [
+                {
+                    "ruleId": v["ruleId"],
+                    "level": "error" if v["severity"] in ("CRITICAL", "HIGH") else "warning",
+                    "message": {"text": v["message"]},
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": v["file"]},
+                            "region": {"startLine": v["line"], "snippet": {"text": v["excerpt"]}},
+                        }
+                    }],
+                    "properties": {"cwe": v["cwe"], "advisory_ref": v["advisory_ref"]},
+                }
+                for v in violations
+            ],
+        }],
+    }
+    print(json.dumps(sarif, indent=2))
+else:
+    if violations:
+        for v in violations:
+            print(f"[FAIL] {v['ruleId']} ({v['severity']}) {v['file']}:{v['line']} — {v['message']}")
+        print(f"[POLICY_FAIL] {len(violations)} violation(s) across {len(rules)} rule(s) (0 bytes egress)")
+    else:
+        print(f"[PASS] 0 violations across {len(rules)} policy rule(s) in {target} (0 bytes egress)")
+
+sys.exit(1 if violations else 0)
+PYEOF
 }
 
 run_drift() {
   local target="${1:-.}" fmt="${2:-text}"
-  if [ -e "$target" ]; then
-    local matched
-    matched=$(grep -rhoE '"Action"[[:space:]]*:[[:space:]]*"\*"|AssumeRole\*|privileged:[[:space:]]*true|hostPath|Strict-Transport-Security|DNSSEC|memory\.max|0-RTT|S3|KMS|OAuth' "$target" 2>/dev/null | head -n 5 | tr '
-' ' ' || true)
-    if [ -n "$matched" ]; then
-      local fb_s="IDP-0001" fb_t="Zero-Trust IAM & Drift Remediation"
-      case "$matched" in
-        *req.body*|*request.json*|*permit!*|*Object.assign*|*OAuth*) fb_s="OAU-0075"; fb_t="Shadow OAuth & API Bridge Remediation" ;;
-        *S3*|*KMS*) fb_s="S3G-2240"; fb_t="S3 Lifecycle & Storage Tier Governance" ;;
-        *privileged*|*hostPath*) fb_s="K8S-1266"; fb_t="Kubernetes Sandbox & Pod Security Hardening" ;;
-      esac
-      IFS='|' read -r r_sku r_title r_url <<< "$(resolve_sku "$matched" "$fb_s" "$fb_t")"
-      [ "$fmt" = "sarif" ] && emit_sarif "$r_sku" "$r_title -> $r_url" && return 0
-      echo "[DRIFT] Matched ($matched) -> $r_sku: $r_title"
-      echo "  Next step: Deterministic runbook ($r_url) or continuous CI guard (/telemetry)."
-    else
-      [ "$fmt" = "sarif" ] && emit_sarif "PASS" "Zero violations" && return 0
-      echo "[PASS] Zero high-severity AST/IAM/K8s drift detected in $target (0 bytes egress)"
-    fi
-  else
+  if [ ! -e "$target" ]; then
     bash "$BASE_DIR/meridian-lint/meridian-lint.sh" "$target"
+    return $?
   fi
+  python3 - "$VERSION" "$target" "$fmt" << 'PYEOF'
+import json, os, re, sys
+from pathlib import Path
+
+ver, target, fmt = sys.argv[1:4]
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+SCAN_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".sh", ".service", ".toml", ".ini", ".cfg"}
+
+RULES = [
+    ("F-01", "S3G-2240", "S3 Lifecycle & Storage Tier Governance", "error",
+     re.compile(r'bucket_key_enabled\s*=\s*false|"BucketKeyEnabled"\s*:\s*false', re.I),
+     "S3 KMS BucketKey disabled (per-object KMS Decrypt cost amplification)."),
+    ("F-07", "IDP-0001", "Zero-Trust IAM & Drift Remediation", "error",
+     re.compile(r'"Action"\s*:\s*"\*"|AssumeRole\*|sts:AssumeRole[^\n]*\*|"AWS"\s*:\s*"\*"', re.I),
+     "Wildcard IAM trust or AssumeRole principal without ExternalId."),
+    ("F-08", "K8S-1266", "Kubernetes Sandbox & Pod Security Hardening", "error",
+     re.compile(r'privileged\s*:\s*true|hostPath\s*:|automountServiceAccountToken\s*:\s*true|automount_service_account_token\s*=\s*true', re.I),
+     "Privileged Kubernetes pod, hostPath mount, or automounted ServiceAccount token."),
+    ("F-09", "K8S-1266", "Envoy L7 Ingress Path Hardening", "error",
+     re.compile(r'merge_slashes\s*:\s*false|"merge_slashes"\s*:\s*"?false"?', re.I),
+     "Envoy merge_slashes disabled (L7 path canonicalization bypass)."),
+    ("F-10", "S3G-2240", "S3 Object Lock WORM Governance", "error",
+     re.compile(r'"Mode"\s*:\s*"GOVERNANCE"|mode\s*=\s*"GOVERNANCE"', re.I),
+     "S3 Object Lock in GOVERNANCE mode instead of 7-year COMPLIANCE WORM."),
+    ("F-11", "IDP-0001", "Privileged Admin SSO Session Hardening", "warning",
+     re.compile(r'session_duration\s*=\s*"PT(?:8|10|12)H"|"SessionDuration"\s*:\s*"PT(?:8|10|12)H"', re.I),
+     "Privileged SSO session duration exceeds 1-hour WebAuthn cap."),
+    ("F-04", "K8S-1266", "Kubernetes Kernel Conntrack Tuning", "warning",
+     re.compile(r'nf_conntrack_max\s*=\s*(?:[1-5]?\d{4}|65536)\b', re.I),
+     "Kernel nf_conntrack_max pinned at <= 65,536."),
+    ("F-06", "IDP-0001", "SPIRE Workload API Socket Isolation", "error",
+     re.compile(r'chmod\s+0?777\s+[^\n]*agent\.sock', re.I),
+     "World-writable 0777 SPIRE agent Unix domain socket."),
+    ("F-12", "S3G-2240", "S3 Public Bucket ACL Exposure", "error",
+     re.compile(r'''\bacl\s*[:=]\s*["\x27]?public-read(?:-write)?["\x27]?''', re.I),
+     "Public S3 bucket ACL (public-read/public-read-write) detected; enforce S3 Block Public Access."),
+    ("F-13", "IDP-0001", "Wildcard IAM Action Grant", "error",
+     re.compile(r'''\bactions?\s*=\s*\[\s*["\x27]?\*["\x27]?|\bAction\W*:\W*\*''', re.I),
+     "Wildcard IAM action grant detected; scope to explicit least-privilege verbs."),
+    ("F-14", "K8S-1266", "Privilege Escalation or Open Ingress CIDR", "warning",
+     re.compile(r'allowPrivilegeEscalation\s*[:=]\s*true|0\.0\.0\.0/0', re.I),
+     "allowPrivilegeEscalation=true or unrestricted 0.0.0.0/0 CIDR detected."),
+]
+
+def strip_comments(line: str) -> str:
+    s = line.lstrip()
+    if s.startswith(("#", "//", "/*", "*")):
+        return ""
+    out, in_s, in_d, esc = [], False, False, False
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            out.append(ch); esc = False; i += 1; continue
+        if ch == "\\":
+            out.append(ch); esc = True; i += 1; continue
+        if ch == "'" and not in_d:
+            in_s = not in_s; out.append(ch); i += 1; continue
+        if ch == '"' and not in_s:
+            in_d = not in_d; out.append(ch); i += 1; continue
+        if not in_s and not in_d:
+            if ch == "#":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "/" and (i == 0 or line[i - 1] != ":"):
+                break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+p = Path(target)
+files = [p] if p.is_file() else [
+    Path(r) / fn
+    for r, dirs, fns in os.walk(p)
+    for _ in [dirs.__setitem__(slice(None), [d for d in sorted(dirs) if d not in SKIP_DIRS])]
+    for fn in sorted(fns)
+    if Path(fn).suffix.lower() in SCAN_EXT or fn == "Dockerfile"
+]
+
+hits = []
+for fp in files:
+    try:
+        lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        continue
+    rel = os.path.relpath(fp, target) if p.is_dir() else fp.name
+    for lno, raw_ln in enumerate(lines, 1):
+        code = strip_comments(raw_ln)
+        if not code:
+            continue
+        for fid, sku, title, lvl, rx, msg in RULES:
+            if rx.search(code):
+                hits.append({"ruleId": fid, "sku": sku, "title": title, "level": lvl, "file": rel, "line": lno, "excerpt": code.strip()[:140], "msg": msg})
+
+if fmt == "sarif":
+    doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "meridian-lint", "version": ver}},
+            "results": [
+                {
+                    "ruleId": h["ruleId"],
+                    "level": h["level"],
+                    "message": {"text": f"{h['msg']} ({h['sku']}: https://meridianpeakdigital.com/store/{h['sku']}?ref=meridian-lint)"},
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": h["file"]},
+                            "region": {"startLine": h["line"], "snippet": {"text": h["excerpt"]}},
+                        }
+                    }],
+                }
+                for h in hits
+            ],
+        }],
+    }
+    print(json.dumps(doc, indent=2))
+elif hits:
+    for h in hits:
+        print(f"[DRIFT] {h['ruleId']} {h['file']}:{h['line']} — {h['msg']} (Runbook: https://meridianpeakdigital.com/store/{h['sku']}?ref=meridian-lint)")
+    print("  Next step: Runbooks £165 ex. VAT (https://meridianpeakdigital.com/store?ref=meridian-lint) | Domain Packs £495 (https://meridianpeakdigital.com/store/packs?ref=meridian-lint) | Sample & Audits (https://meridianpeakdigital.com/audit?ref=meridian-lint)")
+else:
+    print(f"[PASS] Zero high-severity AST/IAM/K8s drift detected in {target} (0 bytes egress)")
+
+sys.exit(1 if hits else 0)
+PYEOF
 }
 
 run_patch() {
@@ -64,9 +347,9 @@ run_patch() {
   hits=$(grep -rnE '(:latest|openssl.*1\.|log4j|xz-utils|0\.0\.0\.0/0|allowPrivilegeEscalation:[[:space:]]*true)' "$target" 2>/dev/null | head -n 5 || true)
   if [ -n "$hits" ]; then
     echo "[PATCH_ADVISORY] Unpinned images or high-risk dependencies detected:"
-    printf '%s
-' "$hits"
-    echo "  Next step: Verified CVE patch runbooks at https://meridianpeakdigital.com/store"
+    printf '%s\n' "$hits"
+    echo "  Next step: Runbooks £165 ex. VAT (https://meridianpeakdigital.com/store?ref=meridian-lint) | Domain Packs £495 (https://meridianpeakdigital.com/store/packs?ref=meridian-lint)"
+    return 1
   else
     echo "[PASS] No unpinned container tags or high-risk patch advisories flagged in $target"
   fi
@@ -74,39 +357,192 @@ run_patch() {
 
 run_sbom() {
   local target="${1:-.}" out="${2:-}"
-  python3 -c 'import hashlib,json,os,sys,datetime
-t,out=sys.argv[1],sys.argv[2]
-comps=[]
-for root,_,files in os.walk(t):
-    if any(x in root for x in (".git","node_modules",".venv","__pycache__")): continue
+  python3 - "$VERSION" "$target" "$out" << 'PYEOF'
+import datetime, hashlib, json, os, sys
+ver, t, out = sys.argv[1:4]
+comps = []
+for root, dirs, files in os.walk(t):
+    dirs[:] = [d for d in sorted(dirs) if d not in (".git", "node_modules", ".venv", "__pycache__")]
     for fn in sorted(files):
-        if fn in ("package.json","requirements.txt","go.mod","Cargo.toml","Dockerfile"):
-            fp=os.path.join(root,fn); h=hashlib.sha256(open(fp,"rb").read()).hexdigest()[:16]
-            comps.append({"type":"file","name":os.path.relpath(fp,t),"version":h})
-doc={"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"metadata":{"timestamp":datetime.datetime.now(datetime.timezone.utc).isoformat(),"tools":[{"name":"meridian-lint","version":"2.8.2"}]},"components":comps}
-txt=json.dumps(doc,indent=2)
-if out: open(out,"w").write(txt+"\n"); print(f"[PASS] CycloneDX v1.5 SBOM ({len(comps)} manifests) written to {out}")
-else: print(txt)' "$target" "$out"
+        if fn in ("package.json", "requirements.txt", "go.mod", "Cargo.toml", "Dockerfile", "Chart.yaml") or fn.endswith((".tf", ".tfvars")):
+            fp = os.path.join(root, fn)
+            h = hashlib.sha256(open(fp, "rb").read()).hexdigest()[:16]
+            comps.append({"type": "file", "name": os.path.relpath(fp, t), "version": h})
+doc = {
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.6",
+    "version": 1,
+    "metadata": {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "tools": {"components": [{"type": "application", "name": "meridian-lint", "version": ver}]},
+    },
+    "components": comps,
+}
+txt = json.dumps(doc, indent=2)
+if out:
+    open(out, "w", encoding="utf-8").write(txt + "\n")
+    print(f"[PASS] CycloneDX v1.6 SBOM ({len(comps)} manifests) written to {out}")
+else:
+    print(txt)
+PYEOF
+}
+
+_scrub_py_helper() {
+  python3 - "$@" << 'PYEOF'
+import hashlib, ipaddress, json, math, os, re, sys, tarfile, zipfile
+from pathlib import Path
+
+mode = sys.argv[1]
+scrubber_dir = os.environ.get("MPD_SCRUBBER_DIR", "")
+for cand in [scrubber_dir, os.path.expanduser("~/BUSINESS (local)/03 Scripts & Pipeline")]:
+    if cand and os.path.isfile(os.path.join(cand, "stream_b_scrubber.py")) and cand not in sys.path:
+        sys.path.insert(0, cand)
+try:
+    from stream_b_scrubber import find_pii_leaks, redact_two_pass
+except Exception:
+    PEM_BLOCK_RX = re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=\s]{16,})?"
+    )
+    SECRET_RX = re.compile(
+        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+        r"|\bsk-(?:live|test|ant|proj)-[A-Za-z0-9_-]{16,}\b|\bxox[baprs]-[A-Za-z0-9-]{16,}\b"
+        r"|(?i)(?:password|secret|token|api[_-]?key|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;]{8,}['\"]?"
+    )
+    ARN_RX = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(\d{12}):([^\s\"',;})]+)")
+    ACCT_RX = re.compile(r"(?<![A-Za-z0-9-])\d{12}(?![A-Za-z0-9-])")
+    IPV4_RX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    EMAIL_RX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+    _KEEP_IPS = {"0.0.0.0", "127.0.0.1", "255.255.255.255"}
+    def redact_two_pass(raw: str, alias_map: dict[str, str]):
+        counts = {"aws_arn": 0, "account_id": 0, "ipv4": 0, "email": 0, "cred": 0, "high_entropy": 0}
+        def _alias(pfx: str, val: str) -> str:
+            if val not in alias_map:
+                alias_map[val] = f"{pfx}-{hashlib.sha256(val.encode()).hexdigest()[:8]}"
+            return alias_map[val]
+        txt, pem_n = PEM_BLOCK_RX.subn("[REDACTED_PRIVATE_KEY]", raw)
+        txt, sec_n = SECRET_RX.subn("[REDACTED_SECRET]", txt)
+        counts["cred"] += pem_n + sec_n
+        def _arn(m):
+            counts["aws_arn"] += 1
+            return m.group(0).replace(m.group(1), _alias("acct", m.group(1)))
+        txt = ARN_RX.sub(_arn, txt)
+        txt = ACCT_RX.sub(lambda m: (counts.__setitem__("account_id", counts["account_id"] + 1) or _alias("acct", m.group(0))), txt)
+        def _ip(m):
+            s = m.group(0)
+            if s in _KEEP_IPS: return s
+            try: ip = ipaddress.IPv4Address(s)
+            except ValueError: return s
+            counts["ipv4"] += 1
+            return _alias("net" if ip.is_private else "pubip", s)
+        txt = IPV4_RX.sub(_ip, txt)
+        txt = EMAIL_RX.sub(lambda m: m.group(0) if m.group(0).endswith("@redacted.local") else (counts.__setitem__("email", counts["email"] + 1) or f"{_alias('usr', m.group(0))}@redacted.local"), txt)
+        return txt, counts
+    def find_pii_leaks(text: str) -> list[str]:
+        leaks = []
+        if PEM_BLOCK_RX.search(text): leaks.append("UNREDACTED_PEM_KEY")
+        if SECRET_RX.search(text): leaks.append("UNREDACTED_SECRET_TOKEN")
+        if ARN_RX.search(text): leaks.append("UNREDACTED_AWS_ARN")
+        return leaks
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+COLLECT_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".service", ".sh", ".log", ".txt", ".toml", ".ini", ".cfg"}
+
+if mode == "secret":
+    infile, outfile = sys.argv[2], sys.argv[3]
+    raw = Path(infile).read_text(encoding="utf-8", errors="ignore")
+    clean, counts = redact_two_pass(raw, {})
+    leaks = find_pii_leaks(clean)
+    if leaks:
+        print(f"[FAIL] Residual PII/secret leak after scrubbing: {leaks}", file=sys.stderr)
+        sys.exit(1)
+    if outfile:
+        Path(outfile).write_text(clean, encoding="utf-8")
+        print(f"[PASS] Sanitized payload written to {outfile} (redactions={sum(counts.values())}, 0 bytes egress)")
+    else:
+        sys.stdout.write(clean)
+    sys.exit(0)
+
+src, dst = Path(sys.argv[2]), Path(sys.argv[3])
+alias_map, totals, scrubbed_files = {}, {"aws_arn": 0, "account_id": 0, "ipv4": 0, "email": 0, "cred": 0, "high_entropy": 0}, []
+for root, dirs, files in os.walk(src):
+    dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+    for fn in sorted(files):
+        fp = Path(root) / fn
+        if fp.suffix.lower() not in COLLECT_EXT and fn != "Dockerfile":
+            continue
+        rel = fp.relative_to(src).as_posix()
+        raw = fp.read_text(encoding="utf-8", errors="ignore")
+        clean, cnt = redact_two_pass(raw, alias_map)
+        leaks = find_pii_leaks(clean)
+        if leaks:
+            print(f"[FAIL] Residual PII/secret leak in {rel}: {leaks}", file=sys.stderr)
+            sys.exit(1)
+        for k, v in cnt.items():
+            totals[k] = totals.get(k, 0) + v
+        scrubbed_files.append((rel, clean))
+
+manifest = {
+    "schema": "meridian.intake-bundle/v1",
+    "files_collected": len(scrubbed_files),
+    "structural_aliases": len(alias_map),
+    "redactions": totals,
+    "egress_bytes": 0,
+}
+
+if mode == "collect":
+    dst.mkdir(parents=True, exist_ok=True)
+    for rel, clean in scrubbed_files:
+        out_f = dst / rel
+        out_f.parent.mkdir(parents=True, exist_ok=True)
+        out_f.write_text(clean, encoding="utf-8")
+    (dst / "meridian-scrub-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[PASS] Collected & scrubbed {len(scrubbed_files)} files into {dst} (redactions={sum(totals.values())}, aliases={len(alias_map)}, 0 bytes egress)")
+elif mode == "bundle":
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.suffix == ".zip":
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel, clean in scrubbed_files:
+                zf.writestr(rel, clean.encode("utf-8"))
+            zf.writestr("meridian-scrub-manifest.json", json.dumps(manifest, indent=2) + "\n")
+    else:
+        import io
+        with tarfile.open(dst, "w:gz") as tf:
+            for rel, clean in scrubbed_files + [("meridian-scrub-manifest.json", json.dumps(manifest, indent=2) + "\n")]:
+                data = clean.encode("utf-8")
+                ti = tarfile.TarInfo(name=rel)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+    print(f"[PASS] Scrubbed archive written to {dst} (files={len(scrubbed_files)}, redactions={sum(totals.values())}, sha256={sha}, 0 bytes egress)")
+PYEOF
 }
 
 run_secret() {
   local infile="" outfile=""
   while [ $# -gt 0 ]; do
-    case "$1" in --input) infile="${2:-}"; shift 2 ;; --out) outfile="${2:-}"; shift 2 ;; *) shift ;; esac
+    case "$1" in --input|-i) infile="${2:-}"; shift 2 ;; --out|-o) outfile="${2:-}"; shift 2 ;; *) shift ;; esac
   done
-  [ -z "$infile" ] || [ ! -f "$infile" ] && { echo "Usage: meridian-lint secret --input <file> [--out <file>]" >&2; exit 1; }
-  python3 -c 'import re,sys
-txt=open(sys.argv[1],encoding="utf-8",errors="ignore").read()
-txt=re.sub(r"([A]KIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}","<REDACTED_AWS_KEY>",txt)
-txt=re.sub(r"g[h]p_[0-9a-zA-Z]{36}","<REDACTED_GITHUB_TOKEN>",txt)
-txt=re.sub(r"sk-[a]nt-api[0-9a-zA-Z_-]{20,}","<REDACTED_ANTHROPIC_KEY>",txt)
-txt=re.sub(r"Bearer\s+[a-zA-Z0-9._-]+","Bearer <REDACTED_BEARER_SECRET>",txt)
-txt=re.sub(r"(?<![0-9.])(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![0-9.])","[INTERNAL_NET]",txt)
-if sys.argv[2]:
-    open(sys.argv[2],"w",encoding="utf-8").write(txt)
-    print(f"[PASS] Sanitized payload written to {sys.argv[2]} (0 bytes egress)")
-else:
-    sys.stdout.write(txt)' "$infile" "$outfile"
+  [ -z "$infile" ] || [ ! -f "$infile" ] && { echo "Usage: meridian-lint secret --input <file> [--out <file>]" >&2; exit 2; }
+  _scrub_py_helper secret "$infile" "$outfile"
+}
+
+run_collect() {
+  local src="." out="./meridian-collected"
+  while [ $# -gt 0 ]; do
+    case "$1" in --out|-o) out="${2:-}"; shift 2 ;; -*) echo "Unknown flag: $1" >&2; exit 2 ;; *) src="$1"; shift ;; esac
+  done
+  [ -d "$src" ] || { echo "Usage: meridian-lint collect <dir> [--out <dir>]" >&2; exit 2; }
+  _scrub_py_helper collect "$src" "$out"
+}
+
+run_bundle() {
+  local src="." out="./meridian-intake-scrubbed.tar.gz"
+  while [ $# -gt 0 ]; do
+    case "$1" in --out|-o) out="${2:-}"; shift 2 ;; -*) echo "Unknown flag: $1" >&2; exit 2 ;; *) src="$1"; shift ;; esac
+  done
+  [ -d "$src" ] || { echo "Usage: meridian-lint bundle <dir> [--out <archive.tar.gz|.zip>]" >&2; exit 2; }
+  _scrub_py_helper bundle "$src" "$out"
 }
 
 run_audit_prep() {
@@ -115,7 +551,8 @@ run_audit_prep() {
     [ ! -e "$target/$item" ] && echo "[GAP] Missing $item (SOC 2 / ISO 27001 A.8 evidence)" && missing=$((missing+1))
   done
   if [ "$missing" -gt 0 ]; then
-    echo "  Next step: Full 72h Forensic Audit & SARIF dossier at https://meridianpeakdigital.com/audit"
+    echo "  Next step: Async Forensic Audit (<=72h SLA, zero calls, NIST SP 800-88 purge cert) at https://meridianpeakdigital.com/audit"
+    return 1
   else
     echo "[PASS] Baseline repository governance artifacts verified for SOC 2 / ISO 27001"
   fi
@@ -123,12 +560,16 @@ run_audit_prep() {
 
 run_wipe_verify() {
   local logf="${1:-}"
-  [ -z "$logf" ] || [ ! -f "$logf" ] && { echo "Usage: meridian-lint wipe-verify <erasure-log-file>" >&2; exit 1; }
-  if grep -Eqi '(NIST.*800-88|IEEE.*2883|Cryptographic Erase|Purge.*Verified|0 errors)' "$logf"; then
-    echo "[PASS] Media sanitization log satisfies NIST SP 800-88 Rev. 2 / IEEE 2883 criteria."
+  [ -z "$logf" ] || [ ! -f "$logf" ] && { echo "Usage: meridian-lint wipe-verify <erasure-log-file>" >&2; exit 2; }
+  local has_std=0 has_proof=0
+  grep -Eqi '(NIST[[:space:]]+(SP[[:space:]]+)?800-88([[:space:]]+Rev\.[[:space:]]*2)?|IEEE[[:space:]]+2883)' "$logf" && has_std=1
+  grep -Eqi '(Cryptographic[[:space:]]+Erase|Purge[[:space:]]+Verified|residual_enclaves=0|0[[:space:]]+Bytes[[:space:]]+Retained)' "$logf" && has_proof=1
+  if [ "$has_std" -eq 1 ] && [ "$has_proof" -eq 1 ]; then
+    echo "[PASS] Media sanitization log satisfies NIST SP 800-88 Rev. 2 / IEEE 2883 cryptographic purge criteria."
   else
-    echo "[FAIL] Incomplete erasure verification markers in $logf."
-    echo "  Next step: Automated ITAD Sanitization Certificates & CSRD dossiers at https://meridianpeakdigital.com"
+    echo "[FAIL] Incomplete erasure verification markers in $logf (requires both NIST SP 800-88 / IEEE 2883 standard AND purge/zero-residual proof; bare '0 errors' is rejected)." >&2
+    echo "  Next step: NIST SP 800-88 purge verification & zero-retention controls at https://meridianpeakdigital.com/trust" >&2
+    exit 1
   fi
 }
 
@@ -137,7 +578,10 @@ run_mcp() {
 }
 
 case "${1:-help}" in
-  drift|scan) shift; T="${1:-.}"; F="text"; [ "${2:-}" = "--format" ] && F="${3:-text}"; run_drift "$T" "$F" ;;
+  check) shift; run_check "$@" ;;
+  collect) shift; run_collect "$@" ;;
+  bundle) shift; run_bundle "$@" ;;
+  drift|scan) shift; T="."; F="text"; while [ $# -gt 0 ]; do case "$1" in --format|-f) F="${2:-text}"; shift 2 ;; sarif|text) F="$1"; shift ;; *) T="$1"; shift ;; esac; done; run_drift "$T" "$F" ;;
   patch) shift; run_patch "${1:-.}" ;;
   sbom) shift; T="${1:-.}"; O=""; [ "${2:-}" = "--out" ] && O="${3:-}"; run_sbom "$T" "$O" ;;
   secret|sanitize) shift; run_secret "$@" ;;
@@ -147,6 +591,6 @@ case "${1:-help}" in
   k8s) shift; [ "${1:-}" = "--manifest" ] && shift; bash "$BASE_DIR/k8s-config-auditor/audit.sh" "${1:-}" ;;
   memory) shift; bash "$BASE_DIR/sre-memory-auditor/audit.sh" "${1:-}" ;;
   --mcp|mcp) run_mcp ;;
-  --version|-v) echo "meridian-lint v$VERSION" ;;
-  *) echo "meridian-lint v$VERSION — Engineering Multi-Tool: meridian-lint <drift|patch|sbom|secret|audit-prep|wipe-verify|dns|k8s|memory|--mcp>" ;;
+  --version|-v) echo "meridian-lint v$VERSION ($OCI_IMAGE)" ;;
+  *) echo "meridian-lint v$VERSION ($OCI_IMAGE) — Zero-Egress CLI: meridian-lint <check|collect|bundle|drift|patch|sbom|secret|audit-prep|wipe-verify|dns|k8s|memory|--mcp>" ;;
 esac

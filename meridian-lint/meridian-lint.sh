@@ -7,7 +7,7 @@ if [ -z "$TARGET" ]; then
     exit 1
 fi
 
-echo "[i] Meridian Peak Digital Ltd - Infrastructure Linter v1.0"
+echo "[i] Meridian Peak Digital Ltd - Infrastructure Linter v2.9.0"
 echo "[i] Scanning: $TARGET"
 echo "--------------------------------------------------------"
 
@@ -36,4 +36,4 @@ fi
 
 echo "--------------------------------------------------------"
 echo "[i] Scan complete."
-echo "For automated remediation: https://meridianpeakdigital.com/store/TLS-0001"
+echo "For automated remediation runbooks: https://meridianpeakdigital.com/store?ref=meridian-lint"

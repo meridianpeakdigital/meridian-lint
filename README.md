@@ -19,7 +19,7 @@ Inspect discovered tools, schema, and browser test sandbox on [Glama](https://gl
 | [`dns-latency-auditor/audit.sh`](dns-latency-auditor/audit.sh) | DNS latency audit script |
 | [`k8s-config-auditor/audit.sh`](k8s-config-auditor/audit.sh) | Kubernetes manifest audit script |
 | [`sre-memory-auditor/audit.sh`](sre-memory-auditor/audit.sh) | Memory/cgroups audit script |
-| [`Dockerfile`](Dockerfile) | Multi-arch rootless Alpine container image (`ghcr.io/meridianpeakdigital/lint:2.8.2`) |
+| [`Dockerfile`](Dockerfile) | Multi-arch rootless Alpine container image (`ghcr.io/meridianpeakdigital/lint:latest`) |
 | [`server.json`](server.json) | Official MCP Registry manifest (`com.meridianpeakdigital/meridian-lint`) |
 
 ## MCP Tools
@@ -79,7 +79,7 @@ Or run the container image:
   "mcpServers": {
     "meridian-lint": {
       "command": "docker",
-      "args": ["run", "--rm", "-i", "ghcr.io/meridianpeakdigital/lint:2.8.2", "--mcp"]
+      "args": ["run", "--rm", "-i", "ghcr.io/meridianpeakdigital/lint:latest", "--mcp"]
     }
   }
 }
@@ -87,7 +87,7 @@ Or run the container image:
 
 ## Additional Installation Options
 
-- **Docker / GHCR:** `docker run --rm -v $(pwd):/workspace:ro ghcr.io/meridianpeakdigital/lint:2.8.2 drift /workspace`
+- **Docker / GHCR:** `docker run --rm -v $(pwd):/workspace:ro ghcr.io/meridianpeakdigital/lint:latest drift /workspace`
 - **Homebrew** (maintained separately in [`meridianpeakdigital/homebrew-tap`](https://github.com/meridianpeakdigital/homebrew-tap)): `brew install meridianpeakdigital/tap/meridian-lint`
 
 ## CLI Subcommands

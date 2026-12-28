@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.9.0"
+VERSION="2.9.1"
 OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
@@ -407,7 +407,7 @@ except Exception:
     SECRET_RX = re.compile(
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
         r"|\bsk-(?:live|test|ant|proj)-[A-Za-z0-9_-]{16,}\b|\bxox[baprs]-[A-Za-z0-9-]{16,}\b"
-        r"|(?i)(?:password|secret|token|api[_-]?key|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;]{8,}['\"]?"
+        r"|(?i:(?:password|secret|token|api[_-]?key|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;]{8,}['\"]?)"
     )
     ARN_RX = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(\d{12}):([^\s\"',;})]+)")
     ACCT_RX = re.compile(r"(?<![A-Za-z0-9-])\d{12}(?![A-Za-z0-9-])")
@@ -445,13 +445,43 @@ except Exception:
         if ARN_RX.search(text): leaks.append("UNREDACTED_AWS_ARN")
         return leaks
 
+_B64_TOK_RX = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
+_B64_SEC_RAW_RX = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b"
+    r"|\b(?:gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b"
+    r"|\bsk-(?:live|test|ant|proj|svcacct|org)-[0-9A-Za-z_-]{16,}\b"
+    r"|\bxox[baprs]-[0-9A-Za-z-]{16,}\b"
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+)
+
+def _redact_b64_secrets(text: str) -> tuple[str, int]:
+    import base64 as _b64
+    hits = 0
+    def _sub(m):
+        nonlocal hits
+        tok = m.group(0)
+        norm = tok.replace("-", "+").replace("_", "/")
+        pad = "=" * ((4 - len(norm) % 4) % 4)
+        try:
+            dec = _b64.b64decode(norm + pad, validate=False).decode("utf-8", errors="ignore")
+        except Exception:
+            return tok
+        if _B64_SEC_RAW_RX.search(dec):
+            hits += 1
+            return "[REDACTED_BASE64_SECRET]"
+        return tok
+    return _B64_TOK_RX.sub(_sub, text), hits
+
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
 COLLECT_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".service", ".sh", ".log", ".txt", ".toml", ".ini", ".cfg"}
 
 if mode == "secret":
     infile, outfile = sys.argv[2], sys.argv[3]
     raw = Path(infile).read_text(encoding="utf-8", errors="ignore")
-    clean, counts = redact_two_pass(raw, {})
+    raw_b64, _b64_n = _redact_b64_secrets(raw)
+    clean, counts = redact_two_pass(raw_b64, {})
+    counts["cred"] = counts.get("cred", 0) + _b64_n
     leaks = find_pii_leaks(clean)
     if leaks:
         print(f"[FAIL] Residual PII/secret leak after scrubbing: {leaks}", file=sys.stderr)
@@ -473,7 +503,9 @@ for root, dirs, files in os.walk(src):
             continue
         rel = fp.relative_to(src).as_posix()
         raw = fp.read_text(encoding="utf-8", errors="ignore")
-        clean, cnt = redact_two_pass(raw, alias_map)
+        raw_b64, _b64_n = _redact_b64_secrets(raw)
+        clean, cnt = redact_two_pass(raw_b64, alias_map)
+        cnt["cred"] = cnt.get("cred", 0) + _b64_n
         leaks = find_pii_leaks(clean)
         if leaks:
             print(f"[FAIL] Residual PII/secret leak in {rel}: {leaks}", file=sys.stderr)
@@ -551,7 +583,7 @@ run_audit_prep() {
     [ ! -e "$target/$item" ] && echo "[GAP] Missing $item (SOC 2 / ISO 27001 A.8 evidence)" && missing=$((missing+1))
   done
   if [ "$missing" -gt 0 ]; then
-    echo "  Next step: Async Forensic Audit (<=72h SLA, zero calls, NIST SP 800-88 purge cert) at https://meridianpeakdigital.com/audit"
+    echo "  Next step: Async Forensic Audit (<=72h SLA, zero calls, NIST SP 800-88 purge cert) at https://meridianpeakdigital.com/audit?ref=meridian-lint"
     return 1
   else
     echo "[PASS] Baseline repository governance artifacts verified for SOC 2 / ISO 27001"
@@ -561,14 +593,25 @@ run_audit_prep() {
 run_wipe_verify() {
   local logf="${1:-}"
   [ -z "$logf" ] || [ ! -f "$logf" ] && { echo "Usage: meridian-lint wipe-verify <erasure-log-file>" >&2; exit 2; }
-  local has_std=0 has_proof=0
+  local has_std=0 has_proof=0 has_neg=0
   grep -Eqi '(NIST[[:space:]]+(SP[[:space:]]+)?800-88([[:space:]]+Rev\.[[:space:]]*2)?|IEEE[[:space:]]+2883)' "$logf" && has_std=1
   grep -Eqi '(Cryptographic[[:space:]]+Erase|Purge[[:space:]]+Verified|residual_enclaves=0|0[[:space:]]+Bytes[[:space:]]+Retained)' "$logf" && has_proof=1
-  if [ "$has_std" -eq 1 ] && [ "$has_proof" -eq 1 ]; then
+  python3 - "$logf" << 'WPY' || has_neg=1
+import re, sys
+t = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+t = re.sub(r"\b(?:0|no|zero)\s+(?:errors?|failures?|failed|warnings?)\b|\b(?:errors?|failures?|failed)\s*[:=]\s*0\b", "", t, flags=re.I)
+neg = r"\b(?:fail(?:ed|ure|ing)?|error(?:s)?|abort(?:ed|ing)?|cancel(?:led|ed)?|incomplete|denied|skip(?:ped)?|timeout|timed\s+out|unverified|missing|unable|invalid|partial|corrupt(?:ed)?|refused|no\s+purge)\b"
+sys.exit(1 if re.search(neg, t, re.I) else 0)
+WPY
+  if [ "$has_neg" -eq 1 ]; then
+    echo "[FAIL] Erasure log indicates error/incomplete state in $logf." >&2
+    echo "  Next step: NIST SP 800-88 purge verification & zero-retention controls at https://meridianpeakdigital.com/trust?ref=meridian-lint" >&2
+    exit 1
+  elif [ "$has_std" -eq 1 ] && [ "$has_proof" -eq 1 ]; then
     echo "[PASS] Media sanitization log satisfies NIST SP 800-88 Rev. 2 / IEEE 2883 cryptographic purge criteria."
   else
     echo "[FAIL] Incomplete erasure verification markers in $logf (requires both NIST SP 800-88 / IEEE 2883 standard AND purge/zero-residual proof; bare '0 errors' is rejected)." >&2
-    echo "  Next step: NIST SP 800-88 purge verification & zero-retention controls at https://meridianpeakdigital.com/trust" >&2
+    echo "  Next step: NIST SP 800-88 purge verification & zero-retention controls at https://meridianpeakdigital.com/trust?ref=meridian-lint" >&2
     exit 1
   fi
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.0 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.1 (Python stdlib only)."""
 
 import base64
 import json
@@ -7,7 +7,7 @@ import re
 import sys
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.0"
+SERVER_VERSION = "2.9.1"
 PROTOCOL_VERSION = "2024-11-05"
 INSTRUCTIONS = (
     "Zero-egress local security diagnostics. Use meridian_scan_drift for IaC/IAM/K8s/network "
@@ -68,7 +68,7 @@ EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RFC1918_RE = re.compile(
     r"\b(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
 )
-B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])")
+B64_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
 WIPE_POS_RE = re.compile(r"800-88|2883|cryptographic\s+erase|\bpurge\b|saniti[sz]ed", re.I)
 WIPE_ZERO_OK_RE = re.compile(
     r"\b(?:0|no|zero)\s+(?:errors?|failures?|failed|warnings?)\b"
@@ -105,7 +105,7 @@ PATCH_RULES = [
         r"alpine:3\.1[0-8]\b|python:3\.[0-9]\b|node:(?:1[0-6]|18)\b", re.I
     ), "Move off EOL base images to a supported LTS release.", "/tools/cve-edge-radar"),
     ("PATCH-SUPPLY-001", "HIGH", re.compile(r"curl[^|\n]+\|\s*(?:ba)?sh", re.I),
-     "Download, verify SHA-256/signature, then execute locally.", "/store/?domain=08"),
+     "Download, verify SHA-256/signature, then execute locally.", "/store/packs"),
 ]
 
 
@@ -145,7 +145,7 @@ def verify_wipe(log_text: str) -> str:
 
 def _eval_rules(kind: str, snippet: str, rules: list) -> str:
     hits = [
-        f"- [{rid}] {sev}: {fix} (Guide: https://meridianpeakdigital.com{path})"
+        f"- [{rid}] {sev}: {fix} (Guide: https://meridianpeakdigital.com{path}{'&' if '?' in path else '?'}ref=meridian-lint)"
         for rid, sev, rx, fix, path in rules
         if rx.search(snippet)
     ]

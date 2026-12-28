@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.1 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.2 (Python stdlib only)."""
 
 import base64
 import json
@@ -7,8 +7,9 @@ import re
 import sys
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.1"
-PROTOCOL_VERSION = "2024-11-05"
+SERVER_VERSION = "2.9.2"
+PROTOCOL_VERSION = "2025-11-25"
+PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
     "Zero-egress local security diagnostics. Use meridian_scan_drift for IaC/IAM/K8s/network "
     "config drift, meridian_analyze_patches for package/tag/supply-chain risk, "
@@ -16,44 +17,46 @@ INSTRUCTIONS = (
     "and meridian_verify_wipe to validate NIST SP 800-88 / IEEE 2883 erasure attestations."
 )
 
-TOOLS = [
-    {
-        "name": "meridian_scan_drift",
-        "description": "Zero-egress IaC, IAM, Kubernetes, and network drift analyzer.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"snippet": {"type": "string"}},
-            "required": ["snippet"],
-        },
-    },
-    {
-        "name": "meridian_analyze_patches",
-        "description": "Checks dependency/container tags and supply-chain install risks.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"snippet": {"type": "string"}},
-            "required": ["snippet"],
-        },
-    },
-    {
-        "name": "meridian_sanitize_telemetry",
-        "description": "Locally redacts cloud/API/PAT/Slack tokens, emails, base64 keys, & IPs.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-    },
-    {
-        "name": "meridian_verify_wipe",
-        "description": "Fail-closed validator for NIST SP 800-88 Rev. 2 / IEEE 2883 wipe logs.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"log_text": {"type": "string"}},
-            "required": ["log_text"],
-        },
-    },
-]
+RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+
+TOOLS = [{'name': 'meridian_scan_drift',
+  'title': 'Scan Drift',
+  'description': 'Flags IAM *, public S3, privileged K8s, 0.0.0.0/0. '
+                 '[PASS]/[FINDING].',
+  'inputSchema': {'type': 'object',
+                  'properties': {'snippet': {'type': 'string',
+                                             'description': 'Config text.'}},
+                  'required': ['snippet'],
+                  'additionalProperties': False},
+  'annotations': RO},
+ {'name': 'meridian_analyze_patches',
+  'title': 'Check Patches',
+  'description': 'Flags :latest, openssl 1./log4j/xz, EOL, curl|sh. '
+                 '[PASS]/[FINDING].',
+  'inputSchema': {'type': 'object',
+                  'properties': {'snippet': {'type': 'string',
+                                             'description': 'Dockerfile/sh.'}},
+                  'required': ['snippet'],
+                  'additionalProperties': False},
+  'annotations': RO},
+ {'name': 'meridian_sanitize_telemetry',
+  'title': 'Redact Secrets',
+  'description': 'Redacts API/cloud/b64 keys, emails, RFC1918 IPs. Clean text.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'text': {'type': 'string',
+                                          'description': 'Logs/config.'}},
+                  'required': ['text'],
+                  'additionalProperties': False},
+  'annotations': RO},
+ {'name': 'meridian_verify_wipe',
+  'title': 'Verify Wipe',
+  'description': 'Fail-closed NIST 800-88/IEEE 2883 check. [PASS]/[FAIL].',
+  'inputSchema': {'type': 'object',
+                  'properties': {'log_text': {'type': 'string',
+                                              'description': 'Wipe log.'}},
+                  'required': ['log_text'],
+                  'additionalProperties': False},
+  'annotations': RO}]
 
 RAW_SECRET_PATTERNS = [
     (re.compile(r"\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
@@ -193,8 +196,11 @@ def main() -> None:
             continue
 
         if method in ("initialize", "server/discover"):
+            pr = req.get("params")
+            pv = pr.get("protocolVersion") if isinstance(pr, dict) else ""
+            pv = pv if pv in PROTOS else PROTOCOL_VERSION
             res = {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": pv,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": INSTRUCTIONS,

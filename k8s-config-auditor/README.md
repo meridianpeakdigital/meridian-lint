@@ -4,10 +4,7 @@ A zero-dependency diagnostic tool to evaluate Kubernetes pod specs and container
 
 ## Quick Start
 
-Run against any Kubernetes YAML or Docker Compose file:
-curl -sSL https://raw.githubusercontent.com/meridianpeakdigital/k8s-config-auditor/main/audit.sh | bash -s -- ./pod.yaml
-
-Or run locally in demo mode:
+Clone, inspect the script, and run locally against any Kubernetes YAML or Docker Compose file (omit the file argument for demo mode):
 git clone https://github.com/meridianpeakdigital/k8s-config-auditor.git
 cd k8s-config-auditor
 chmod +x audit.sh

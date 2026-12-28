@@ -1,0 +1,19 @@
+{
+  "name": "meridian-lint",
+  "version": "2.9.2",
+  "description": "Local stdio MCP server for IaC/IAM drift, patch risk, secret redaction, and NIST SP 800-88 wipe checks.",
+  "mcpServers": {
+    "meridian-lint": {
+      "command": "docker",
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "--network",
+        "none",
+        "ghcr.io/meridianpeakdigital/lint:2.9.2",
+        "--mcp"
+      ]
+    }
+  }
+}

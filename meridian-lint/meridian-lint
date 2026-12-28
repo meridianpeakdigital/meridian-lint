@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.9.1"
+VERSION="2.9.2"
 OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
@@ -19,7 +19,6 @@ q, fb_s, fb_t = sys.argv[1].lower(), sys.argv[2], sys.argv[3]
 data = {"routes": []}
 for p in [
     os.path.expanduser("~/.cache/meridianpeak/sku-routes.json"),
-    os.path.expanduser("~/BUSINESS (local)/05 Storefront & Web/public/sku-routes.json"),
 ]:
     if os.path.isfile(p):
         try:
@@ -394,7 +393,7 @@ from pathlib import Path
 
 mode = sys.argv[1]
 scrubber_dir = os.environ.get("MPD_SCRUBBER_DIR", "")
-for cand in [scrubber_dir, os.path.expanduser("~/BUSINESS (local)/03 Scripts & Pipeline")]:
+for cand in ([scrubber_dir] if scrubber_dir else []):
     if cand and os.path.isfile(os.path.join(cand, "stream_b_scrubber.py")) and cand not in sys.path:
         sys.path.insert(0, cand)
 try:

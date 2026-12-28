@@ -2,9 +2,13 @@
 
 A single-file, zero-dependency diagnostic tool to evaluate DNS resolution latency across primary Anycast providers and measure edge Time-To-First-Byte (TTFB) in under 10 seconds.
 
-## Quick Start (No Install Required)
+## Quick Start
 
-curl -sSL https://raw.githubusercontent.com/meridianpeakdigital/dns-latency-auditor/main/audit.sh | bash -s -- example.com
+Clone, inspect the script, and run locally (performs DNS lookups with dig and a TLS/TTFB check with curl):
+git clone https://github.com/meridianpeakdigital/dns-latency-auditor.git
+cd dns-latency-auditor
+chmod +x audit.sh
+./audit.sh example.com
 
 ## What It Tests
 1. Anycast Resolution Variance across Cloudflare (1.1.1.1), Google (8.8.8.8), Quad9 (9.9.9.9), and OpenDNS (208.67.222.222).

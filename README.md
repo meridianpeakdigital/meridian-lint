@@ -1,101 +1,67 @@
 # meridian-lint
 
-Local stdio **MCP server** and security linting CLI implemented in this repository. The MCP server ([`mcp_server.py`](mcp_server.py)) uses only Python's standard library (`json`, `re`, `sys`) and performs zero network requests.
+Lightweight, open-source security linting CLI and local stdio **MCP server** built using only Python's standard library (no `pip install`, no account, no telemetry). Intended as a fast local pre-check alongside deeper scanners such as Checkov, Trivy, or Semgrep — not a replacement for them.
 
+[![CI](https://github.com/meridianpeakdigital/meridian-lint/actions/workflows/ci.yml/badge.svg)](https://github.com/meridianpeakdigital/meridian-lint/actions/workflows/ci.yml)
 [![meridian-lint MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint/badges/score.svg)](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint)
 
 ## Glama MCP Listing
 
 [![meridian-lint MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint/badges/card.svg)](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint)
 
-Inspect discovered tools, schema, and browser test sandbox on [Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint).
+Inspect discovered tools, schemas, and the browser sandbox on [Glama](https://glama.ai/mcp/servers/meridianpeakdigital/meridian-lint).
 
-## Repository Structure
+## Network & Trust Summary
 
-| Path | Description |
-| --- | --- |
-| [`mcp_server.py`](mcp_server.py) | Standalone stdio JSON-RPC 2.0 MCP server implementing all 4 tools |
-| [`meridian-lint/meridian-lint`](meridian-lint/meridian-lint) | CLI entrypoint (`--mcp` delegates directly to `mcp_server.py`) |
-| [`dns-latency-auditor/audit.sh`](dns-latency-auditor/audit.sh) | DNS latency audit script |
-| [`k8s-config-auditor/audit.sh`](k8s-config-auditor/audit.sh) | Kubernetes manifest audit script |
-| [`sre-memory-auditor/audit.sh`](sre-memory-auditor/audit.sh) | Memory/cgroups audit script |
-| [`Dockerfile`](Dockerfile) | Multi-arch rootless Alpine container image (`ghcr.io/meridianpeakdigital/lint:latest`) |
-| [`server.json`](server.json) | Official MCP Registry manifest (`com.meridianpeakdigital/meridian-lint`) |
+- `mcp_server.py` uses Python's standard library only (`base64`, `json`, `re`, `sys`) and makes **zero outbound network calls**.
+- Only the standalone CLI `dns` subcommand performs network calls (`dig` DNS queries and a `curl` TLS/TTFB timing check).
+- MCP tool annotations (`readOnlyHint: true`, `openWorldHint: false`) are advisory hints, not OS sandboxes — run untrusted input in Docker with `--network none`.
+- The open-source core works standalone with no login; findings include optional links to Meridian Peak Digital runbooks. See [`SECURITY.md`](SECURITY.md) for disclosure details.
 
-## MCP Tools
+## Tools
+
+All four MCP tools are read-only, idempotent, and support protocol revisions `2024-11-05` through `2025-11-25`:
 
 | Tool | Input | Purpose |
 | --- | --- | --- |
-| `meridian_scan_drift` | `snippet` (`string`) | Detects risky IaC, IAM, S3 ACL, Kubernetes privilege, `hostPath`, `:latest`, and `0.0.0.0/0` patterns. |
-| `meridian_analyze_patches` | `snippet` (`string`) | Flags high-risk dependency/container snippets (`openssl 1.`, `log4j`, `xz-utils`, unpinned `:latest`, privilege escalation). |
-| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts AWS access keys, GitHub tokens, Anthropic API keys, bearer tokens, and RFC 1918 private IPs (`10/8`, `172.16/12`, `192.168/16`). |
-| `meridian_verify_wipe` | `log_text` (`string`) | Checks media erasure logs for NIST SP 800-88 / IEEE 2883 purge verification markers. |
+| `meridian_scan_drift` | `snippet` (`string`) | Flags wildcard IAM actions, public S3 ACLs, privileged K8s/`hostPath` flags, and `0.0.0.0/0` ingress rules. |
+| `meridian_analyze_patches` | `snippet` (`string`) | Flags `:latest` tags, risky packages (`openssl 1.`, `log4j`, `xz-utils`), EOL base images, and `curl \| sh` installs. |
+| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts cloud/GitHub/API/Slack/bearer tokens, base64-encoded secrets, emails, and RFC 1918 private IPs. |
+| `meridian_verify_wipe` | `log_text` (`string`) | Fail-closed validator for NIST SP 800-88 Rev. 2 / IEEE 2883 erasure logs. |
 
-## Run From Source
+## Quick Start
 
-Requires Python 3 (standard library only, no `pip install`).
+Run from source (Python 3 stdlib only): `git clone https://github.com/meridianpeakdigital/meridian-lint.git && cd meridian-lint && python3 mcp_server.py` (or `./meridian-lint/meridian-lint --mcp`).
 
-```bash
-git clone https://github.com/meridianpeakdigital/meridian-lint.git
-cd meridian-lint
-python3 mcp_server.py
-```
-
-Or via the CLI wrapper:
+Verify locally:
 
 ```bash
-./meridian-lint/meridian-lint --mcp
-```
-
-### Quick Verification
-
-```bash
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"meridian_sanitize_telemetry","arguments":{"text":"10.0.1.25 172.16.0.5 192.168.1.42"}}}' \
-  | python3 mcp_server.py
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python3 mcp_server.py
 ```
 
 ### MCP Client Configuration (stdio)
 
-Run directly from a local clone:
-
-```json
-{
-  "mcpServers": {
-    "meridian-lint": {
-      "command": "python3",
-      "args": ["/path/to/meridian-lint/mcp_server.py"]
-    }
-  }
-}
-```
-
-Or run the container image:
+Recommended offline container (`linux/amd64` + `linux/arm64`, rootless Alpine; pin a version tag or SHA-256 digest in CI):
 
 ```json
 {
   "mcpServers": {
     "meridian-lint": {
       "command": "docker",
-      "args": ["run", "--rm", "-i", "ghcr.io/meridianpeakdigital/lint:latest", "--mcp"]
+      "args": ["run", "--rm", "-i", "--network", "none", "ghcr.io/meridianpeakdigital/lint:latest", "--mcp"]
     }
   }
 }
 ```
 
-## Additional Installation Options
+Or run directly from a local clone with `"command": "python3"` and `"args": ["/path/to/meridian-lint/mcp_server.py"]`.
 
-- **Docker / GHCR:** `docker run --rm -v $(pwd):/workspace:ro ghcr.io/meridianpeakdigital/lint:latest drift /workspace`
-- **Homebrew** (maintained separately in [`meridianpeakdigital/homebrew-tap`](https://github.com/meridianpeakdigital/homebrew-tap)): `brew install meridianpeakdigital/tap/meridian-lint`
+## CLI, Docker & Homebrew
 
-## CLI Subcommands
+- **Docker CLI:** `docker run --rm --network none -v $(pwd):/workspace:ro ghcr.io/meridianpeakdigital/lint:latest drift /workspace`
+- **Homebrew:** `brew install meridianpeakdigital/tap/meridian-lint` ([homebrew-tap](https://github.com/meridianpeakdigital/homebrew-tap))
+- **Subcommands:** `drift`, `patch`, `sbom`, `secret`, `audit-prep`, `wipe-verify`, `dns`, `k8s`, `memory`, `--mcp`, `--version`
 
-`drift`, `patch`, `sbom`, `secret`, `audit-prep`, `wipe-verify`, `dns`, `k8s`, `memory`, `--mcp`, `--version`.
+## License & Key Files
 
-*Network note:* `mcp_server.py` makes zero network calls. The standalone CLI `dns` subcommand performs DNS lookups, and CLI `resolve_sku` falls back to fetching `sku-routes.json` from `meridianpeakdigital.com` only if no local cache file is present.
-
-## License
-
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE). Key files: [`mcp_server.py`](mcp_server.py), [`meridian-lint/meridian-lint`](meridian-lint/meridian-lint), [`Dockerfile`](Dockerfile), [`server.json`](server.json), [`gemini-extension.json`](gemini-extension.json), [`SECURITY.md`](SECURITY.md), [`icon.png`](icon.png), [`.github/workflows/ci.yml`](.github/workflows/ci.yml).

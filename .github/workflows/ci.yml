@@ -21,7 +21,7 @@ jobs:
           bash -n meridian-lint/meridian-lint meridian-lint/meridian-lint.sh k8s-config-auditor/audit.sh dns-latency-auditor/audit.sh sre-memory-auditor/audit.sh
           ! grep -rn "BUSINESS (local)" --exclude-dir=.git --exclude-dir=.github .
       - name: Run MCP server and redaction smoke tests
-        run: python3 tests/smoke_test.py
+        run: python3 tests/smoke_test.py && python3 tests/context_test.py
       - name: Build and smoke-test offline container
         run: |
           docker build -t meridian-lint:ci .

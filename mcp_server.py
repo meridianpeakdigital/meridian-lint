@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.2 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.3 (Python stdlib only)."""
 
 import base64
 import json
@@ -7,7 +7,7 @@ import re
 import sys
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.2"
+SERVER_VERSION = "2.9.3"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -112,6 +112,114 @@ PATCH_RULES = [
 ]
 
 
+# ---- Context: read the whole rule or policy statement around a line, not the line alone ----
+_OPEN_CIDR = re.compile(r"0\.0\.0\.0/0|(?<![\w:])::/0")
+_OUT = re.compile(r"egress|outbound|destination|\broutes?\b|_route\b|route_table|nat_gateway", re.I)
+_IN = re.compile(r"ingress|inbound|source_(?:ranges|address|cidr)|sourceRanges|authorized_(?:networks|ip)|public_access_cidrs|publicAccessCidrs|security_ips|allow(?:ed|list)|whitelist", re.I)
+_STMT = re.compile(r"""^\s*(?:-\s*)?["']?(?:effect|actions?|not_?actions?)["']?\s*[:=]""", re.I | re.M)
+
+
+def parents(lines: list[str], idx: int) -> list[tuple[str, str]]:
+    """(header, body) of each block around line idx, inner one first. Works for braces (HCL, JSON) and for YAML indents."""
+    out, depth, end = [], 0, idx
+    if any("{" in ln or "[" in ln for ln in lines[: idx + 1]) and not re.match(r"\s*(?:-\s+)?[\w.\"'-]+:(?:\s|$)", lines[idx]) or lines[idx].lstrip().startswith(('"', "'")) and "{" in "".join(lines[: idx + 1]):
+        for i in range(idx, -1, -1):
+            code = re.sub(r"\$\{[^{}]*\}", "", lines[i])
+            if i == idx:
+                code = code[: max(code.rfind("0.0.0.0/0"), code.rfind("*"), 0)]
+            for ch in reversed(code):
+                if ch in "}]":
+                    depth += 1
+                elif ch in "{[":
+                    depth -= 1
+                    if depth < 0:
+                        depth, need, end = 0, 1, i
+                        rest = lines[i][lines[i].rfind(ch) + 1:]
+                        for end in range(i, len(lines)):
+                            seg = re.sub(r"\$\{[^{}]*\}", "", rest if end == i else lines[end])
+                            need += sum(c in "{[" for c in seg) - sum(c in "}]" for c in seg)
+                            if need <= 0:
+                                break
+                        head = f"{lines[i - 1]} {lines[i]}" if i and lines[i - 1].rstrip().endswith((":", "=")) else lines[i]
+                        out.append((head, "\n".join(lines[i: end + 1])))
+        return out
+
+    def indent(s: str) -> int:
+        m = re.match(r"(\s*)(-\s+)?", s)
+        return len(m.group(1)) + (1 if m.group(2) else 0)
+
+    level, i = indent(lines[idx]), idx
+    if lines[idx].lstrip().startswith("- "):
+        level += 1
+    while i >= 0 and level > 0:
+        if lines[i].strip() and indent(lines[i]) < level or (i == idx and lines[i].lstrip().startswith("- ")):
+            level = indent(lines[i])
+            end = i + 1
+            while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > level or (not lines[i].lstrip().startswith("- ") and lines[end].lstrip().startswith("- ") and indent(lines[end]) >= level)):
+                end += 1
+            out.append((lines[i], "\n".join(lines[i:end])))
+        i -= 1
+    return out
+
+
+def open_to_internet(lines: list[str], idx: int) -> bool | None:
+    """True: an inbound rule lets in any address. False: outbound, a route or a deny rule. None: the text does not say."""
+    line = lines[idx]
+    around = parents(lines, idx)
+    for head, body in around:
+        if len(body) < 1500 and re.search(r"^\s*deny\s*\{", body, re.I | re.M) and not re.search(r"^\s*allow\s*\{", body, re.I | re.M):
+            return False
+    for head, body in [(line, line), *around]:
+        if re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:egress|outbound)|(?:rule_action|access|action)["']?\s*[:=]\s*["']?(?:deny|drop|reject|block)\b|^\s*deny\s*[{:]""", body if head is not line else line, re.I | re.M) and len(body) < 4000 and not re.search(r"^\s*(?:resource|module)\b.*security_group\"\s", head):
+            return False
+        if re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:ingress|inbound)""", body, re.I) and len(body) < 2500:
+            return True
+        key = re.split(r"0\.0\.0\.0/0", head)[0]
+        if _OUT.search(key):
+            return False
+        if _IN.search(key):
+            return True
+        if re.match(r"\s*resource\b|\s*[\w-]+:\s*$", head) and _IN.search(body) and not _OUT.search(body):
+            return True
+    return None
+
+
+def statement(lines: list[str], idx: int) -> str:
+    """The IAM policy statement that this line belongs to, or nothing."""
+    for head, body in parents(lines, idx):
+        if _STMT.search(body) and not re.search(r"statements?[\"']?\s*[:=]\s*\[|^\s*(?:data|resource)\b", head, re.I) and not re.match(r"\s*(?:-\s*)?[\"']?(?:not_?)?(?:actions?|resources?|principals?|condition)\b", head, re.I):
+            return body
+    return ""
+
+
+_ANY = r"""["']?\*["']?"""
+_ANY_PRINCIPAL = re.compile(rf"""principals?["']?\s*[:=]\s*{_ANY}\s*(?:[,}}\n]|$)|["']?AWS["']?\s*[:=]\s*\[?\s*{_ANY}|identifiers\s*=\s*\[\s*["']\*["']""", re.I)
+_ALL_ACTIONS = re.compile(r"""\b(?<!not)actions?["']?\s*[:=]\s*\[?\s*["']?\*["']?\s*(?:[,\]}]|$)""", re.I | re.M)
+
+
+def iam_problem(lines: list[str], idx: int) -> str:
+    """"trust" (anyone may use it), "assume" (may take on any role), "all" (every action), or nothing. Reads the whole statement."""
+    line = lines[idx]
+    if "*" not in line:
+        return ""
+    st = statement(lines, idx)
+    if not st:
+        if _ALL_ACTIONS.search(line):
+            return "all"
+        return "trust" if _ANY_PRINCIPAL.search(line) else ""
+    if re.search(r"""effect["']?\s*[:=]\s*["']?deny""", st, re.I):
+        return ""
+    limited = re.search(r"""\bconditions?["']?\s*(?:[:={])""", st, re.I)
+    if _ALL_ACTIONS.search(line):
+        return "all"
+    if _ANY_PRINCIPAL.search(line) or (re.search(r"identifiers", line) and re.search(r"""["']\*["']""", line)):
+        return "" if limited else "trust"
+    roles = re.search(r"sts:AssumeRole(?![A-Za-z])|sts:\*", st)
+    if roles and not limited and re.search(rf"""\bresources?["']?\s*[:=]\s*\[?\s*{_ANY}\s*(?:[,\]}}]|$)""", line, re.I):
+        return "assume"
+    return ""
+
+
 def _redact_b64(match: re.Match[str]) -> str:
     tok = match.group(0)
     norm = tok.replace("-", "+").replace("_", "/")
@@ -163,7 +271,11 @@ def call_tool(name: str, args: dict) -> dict:
     if name == "meridian_verify_wipe":
         return {"content": [{"type": "text", "text": verify_wipe(str(args.get("log_text", "")))}]}
     if name == "meridian_scan_drift":
-        txt = _eval_rules("DRIFT", str(args.get("snippet", "")), DRIFT_RULES)
+        snippet = str(args.get("snippet", ""))
+        rows = snippet.splitlines()
+        # An open address counts unless the text shows that it is outbound, a route or a deny rule.
+        skip = {"DRIFT-NET-001"} if not any(_OPEN_CIDR.search(r) and open_to_internet(rows, i) is not False for i, r in enumerate(rows)) else set()
+        txt = _eval_rules("DRIFT", snippet, [r for r in DRIFT_RULES if r[0] not in skip])
         return {"content": [{"type": "text", "text": txt}]}
     if name == "meridian_analyze_patches":
         txt = _eval_rules("PATCH", str(args.get("snippet", "")), PATCH_RULES)

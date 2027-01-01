@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.9.2"
+VERSION="2.9.3"
 OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
@@ -57,7 +57,7 @@ import fnmatch, json, os, re, sys
 from pathlib import Path
 
 ver, pol_path, rule_flt, target, fmt = sys.argv[1:6]
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist", "__MACOSX"}
 
 def strip_comments(line: str) -> str:
     s = line.lstrip()
@@ -214,12 +214,15 @@ run_drift() {
     bash "$BASE_DIR/meridian-lint/meridian-lint.sh" "$target"
     return $?
   fi
-  python3 - "$VERSION" "$target" "$fmt" << 'PYEOF'
+  python3 - "$VERSION" "$target" "$fmt" "$BASE_DIR" << 'PYEOF'
 import json, os, re, sys
 from pathlib import Path
 
 ver, target, fmt = sys.argv[1:4]
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+sys.dont_write_bytecode = True
+sys.path[0] = sys.argv[4]  # our own folder, never the folder being scanned
+from mcp_server import _OPEN_CIDR, iam_problem, open_to_internet
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist", "__MACOSX"}
 SCAN_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".sh", ".service", ".toml", ".ini", ".cfg"}
 
 RULES = [
@@ -227,8 +230,7 @@ RULES = [
      re.compile(r'bucket_key_enabled\s*=\s*false|"BucketKeyEnabled"\s*:\s*false', re.I),
      "S3 KMS BucketKey disabled (per-object KMS Decrypt cost amplification)."),
     ("F-07", "IDP-0001", "Zero-Trust IAM & Drift Remediation", "error",
-     re.compile(r'"Action"\s*:\s*"\*"|AssumeRole\*|sts:AssumeRole[^\n]*\*|"AWS"\s*:\s*"\*"', re.I),
-     "Wildcard IAM trust or AssumeRole principal without ExternalId."),
+     None, "Anyone can use this, or this role can take on any role. Name the exact accounts and roles."),
     ("F-08", "K8S-1266", "Kubernetes Sandbox & Pod Security Hardening", "error",
      re.compile(r'privileged\s*:\s*true|hostPath\s*:|automountServiceAccountToken\s*:\s*true|automount_service_account_token\s*=\s*true', re.I),
      "Privileged Kubernetes pod, hostPath mount, or automounted ServiceAccount token."),
@@ -251,11 +253,11 @@ RULES = [
      re.compile(r'''\bacl\s*[:=]\s*["\x27]?public-read(?:-write)?["\x27]?''', re.I),
      "Public S3 bucket ACL (public-read/public-read-write) detected; enforce S3 Block Public Access."),
     ("F-13", "IDP-0001", "Wildcard IAM Action Grant", "error",
-     re.compile(r'''\bactions?\s*=\s*\[\s*["\x27]?\*["\x27]?|\bAction\W*:\W*\*''', re.I),
+     None,
      "Wildcard IAM action grant detected; scope to explicit least-privilege verbs."),
     ("F-14", "K8S-1266", "Privilege Escalation or Open Ingress CIDR", "warning",
-     re.compile(r'allowPrivilegeEscalation\s*[:=]\s*true|0\.0\.0\.0/0', re.I),
-     "allowPrivilegeEscalation=true or unrestricted 0.0.0.0/0 CIDR detected."),
+     re.compile(r'allowPrivilegeEscalation\s*[:=]\s*true', re.I),
+     "allowPrivilegeEscalation=true, or an inbound rule open to any address (0.0.0.0/0)."),
 ]
 
 def strip_comments(line: str) -> str:
@@ -299,12 +301,17 @@ for fp in files:
     except Exception:
         continue
     rel = os.path.relpath(fp, target) if p.is_dir() else fp.name
-    for lno, raw_ln in enumerate(lines, 1):
-        code = strip_comments(raw_ln)
+    codes = [strip_comments(x) for x in lines]
+    for lno, code in enumerate(codes, 1):
         if not code:
             continue
+        found = set()
+        if "*" in code:
+            found.add({"trust": "F-07", "assume": "F-07", "all": "F-13"}.get(iam_problem(codes, lno - 1), ""))
+        if _OPEN_CIDR.search(code) and open_to_internet(codes, lno - 1):
+            found.add("F-14")
         for fid, sku, title, lvl, rx, msg in RULES:
-            if rx.search(code):
+            if fid in found or (rx and rx.search(code)):
                 hits.append({"ruleId": fid, "sku": sku, "title": title, "level": lvl, "file": rel, "line": lno, "excerpt": code.strip()[:140], "msg": msg})
 
 if fmt == "sarif":
@@ -343,7 +350,7 @@ PYEOF
 
 run_patch() {
   local target="${1:-.}" hits
-  hits=$(grep -rnE '(:latest|openssl.*1\.|log4j|xz-utils|0\.0\.0\.0/0|allowPrivilegeEscalation:[[:space:]]*true)' "$target" 2>/dev/null | head -n 5 || true)
+  hits=$(grep -rnE '(:latest|openssl.*1\.|log4j|xz-utils)' "$target" 2>/dev/null | head -n 5 || true)
   if [ -n "$hits" ]; then
     echo "[PATCH_ADVISORY] Unpinned images or high-risk dependencies detected:"
     printf '%s\n' "$hits"
@@ -397,7 +404,7 @@ for cand in ([scrubber_dir] if scrubber_dir else []):
     if cand and os.path.isfile(os.path.join(cand, "stream_b_scrubber.py")) and cand not in sys.path:
         sys.path.insert(0, cand)
 try:
-    from stream_b_scrubber import find_pii_leaks, redact_two_pass
+    from stream_b_scrubber import KV_SEC_RX, PHONE_RX, _is_phone, _skip_kv, find_pii_leaks, redact_two_pass
 except Exception:
     PEM_BLOCK_RX = re.compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -406,13 +413,30 @@ except Exception:
     SECRET_RX = re.compile(
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
         r"|\bsk-(?:live|test|ant|proj)-[A-Za-z0-9_-]{16,}\b|\bxox[baprs]-[A-Za-z0-9-]{16,}\b"
-        r"|(?i:(?:password|secret|token|api[_-]?key|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;]{8,}['\"]?)"
+        ""
     )
     ARN_RX = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(\d{12}):([^\s\"',;})]+)")
     ACCT_RX = re.compile(r"(?<![A-Za-z0-9-])\d{12}(?![A-Za-z0-9-])")
     IPV4_RX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
     EMAIL_RX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
     _KEEP_IPS = {"0.0.0.0", "127.0.0.1", "255.255.255.255"}
+    PHONE_RX = re.compile(
+        r"(?<![0-9A-Za-z._/+:-])(?:"
+        r"\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?(?:\d[\s.-]?){7,13}\d"
+        r"|\b07\d{3}[\s.-]?\d{6}\b|\b0[12]\d{1,3}[\s.-]?\d{3,4}[\s.-]?\d{3,4}\b"
+        r")(?![0-9A-Za-z_-])"
+    )
+    KV_SEC_RX = re.compile(
+        r"(?i)(\b(?:password|passwd|pwd|pass|secret|client[_-]?secret|api[_-]?token|"
+        r"auth[_-]?token|access[_-]?token|token|tok|api[_-]?key|apikey|access[_-]?key|"
+        r"private[_-]?key)\b\s*[:=]\s*)([\'\"]?)([^\s\'\",;}{]{6,})(\2)"
+    )
+    _KV_SKIP = ("var.", "data.", "local.", "module.", "env.", "os.", "[REDACTED", "$", "<", "{", "arn:")
+    _KV_WORDS = {"true", "false", "null", "none", "required", "optional", "bearer", "example", "redacted"}
+    def _is_phone(v: str) -> bool:
+        return 8 <= sum(c.isdigit() for c in v) <= 15
+    def _skip_kv(v: str) -> bool:
+        return v.startswith(_KV_SKIP) or v.lower() in _KV_WORDS
     def redact_two_pass(raw: str, alias_map: dict[str, str]):
         counts = {"aws_arn": 0, "account_id": 0, "ipv4": 0, "email": 0, "cred": 0, "high_entropy": 0}
         def _alias(pfx: str, val: str) -> str:
@@ -436,12 +460,18 @@ except Exception:
             return _alias("net" if ip.is_private else "pubip", s)
         txt = IPV4_RX.sub(_ip, txt)
         txt = EMAIL_RX.sub(lambda m: m.group(0) if m.group(0).endswith("@redacted.local") else (counts.__setitem__("email", counts["email"] + 1) or f"{_alias('usr', m.group(0))}@redacted.local"), txt)
+        txt=KV_SEC_RX.sub(lambda k:k.group(0) if _skip_kv(k.group(3)) else (counts.__setitem__("cred",counts["cred"]+1) or f"{k.group(1)}{k.group(2)}[REDACTED_SECRET]{k.group(4)}"),txt)
+        txt=PHONE_RX.sub(lambda p:(counts.__setitem__("cred",counts["cred"]+1) or "[REDACTED_PHONE]") if _is_phone(p.group(0)) else p.group(0),txt)
         return txt, counts
     def find_pii_leaks(text: str) -> list[str]:
         leaks = []
         if PEM_BLOCK_RX.search(text): leaks.append("UNREDACTED_PEM_KEY")
         if SECRET_RX.search(text): leaks.append("UNREDACTED_SECRET_TOKEN")
         if ARN_RX.search(text): leaks.append("UNREDACTED_AWS_ARN")
+        if ACCT_RX.search(text):leaks.append("UNREDACTED_ACCOUNT_ID")
+        if any(not x.group(0).lower().endswith(("@redacted.local","@meridianpeakdigital.com","@example.com")) for x in EMAIL_RX.finditer(text)):leaks.append("UNREDACTED_EMAIL")
+        if any(_is_phone(x.group(0)) for x in PHONE_RX.finditer(text)):leaks.append("UNREDACTED_PHONE")
+        if any(not _skip_kv(x.group(3)) for x in KV_SEC_RX.finditer(text)):leaks.append("UNREDACTED_SECRET_KV")
         return leaks
 
 _B64_TOK_RX = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
@@ -472,7 +502,7 @@ def _redact_b64_secrets(text: str) -> tuple[str, int]:
         return tok
     return _B64_TOK_RX.sub(_sub, text), hits
 
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".wrangler", "dist", "__MACOSX"}
 COLLECT_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".service", ".sh", ".log", ".txt", ".toml", ".ini", ".cfg"}
 
 if mode == "secret":
@@ -493,26 +523,35 @@ if mode == "secret":
     sys.exit(0)
 
 src, dst = Path(sys.argv[2]), Path(sys.argv[3])
+sv=set()
 alias_map, totals, scrubbed_files = {}, {"aws_arn": 0, "account_id": 0, "ipv4": 0, "email": 0, "cred": 0, "high_entropy": 0}, []
 for root, dirs, files in os.walk(src):
     dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
     for fn in sorted(files):
         fp = Path(root) / fn
+        if fn in {".DS_Store","Thumbs.db","desktop.ini"} or fn.startswith("._"):continue
+        if fn.startswith(".env") or fp.suffix.lower()==".env":
+            _e=fp.read_text(encoding="utf-8",errors="ignore")
+            [sv.add(k.group(3)) for k in KV_SEC_RX.finditer(_e) if len(k.group(3))>=8 and not _skip_kv(k.group(3))]
+            continue
         if fp.suffix.lower() not in COLLECT_EXT and fn != "Dockerfile":
             continue
         rel = fp.relative_to(src).as_posix()
         raw = fp.read_text(encoding="utf-8", errors="ignore")
+        [sv.add(k.group(3)) for k in KV_SEC_RX.finditer(raw) if len(k.group(3))>=8 and not _skip_kv(k.group(3))]
         raw_b64, _b64_n = _redact_b64_secrets(raw)
         clean, cnt = redact_two_pass(raw_b64, alias_map)
         cnt["cred"] = cnt.get("cred", 0) + _b64_n
-        leaks = find_pii_leaks(clean)
-        if leaks:
-            print(f"[FAIL] Residual PII/secret leak in {rel}: {leaks}", file=sys.stderr)
-            sys.exit(1)
         for k, v in cnt.items():
             totals[k] = totals.get(k, 0) + v
         scrubbed_files.append((rel, clean))
 
+_s=sorted(sv,key=len,reverse=True)
+for _i,(_r,_c) in enumerate(scrubbed_files):
+ for _x in _s:_c=_c.replace(_x,"[REDACTED_SECRET]")
+ scrubbed_files[_i]=(_r,_c)
+ _k=find_pii_leaks(_c)
+ if _k:print(f"[FAIL] {_r}:{_k}",file=sys.stderr);sys.exit(1)
 manifest = {
     "schema": "meridian.intake-bundle/v1",
     "files_collected": len(scrubbed_files),

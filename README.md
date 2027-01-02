@@ -62,6 +62,13 @@ Or run directly from a local clone with `"command": "python3"` and `"args": ["/p
 - **Homebrew:** `brew install meridianpeakdigital/tap/meridian-lint` ([homebrew-tap](https://github.com/meridianpeakdigital/homebrew-tap))
 - **Subcommands:** `drift`, `patch`, `sbom`, `secret`, `audit-prep`, `wipe-verify`, `dns`, `k8s`, `memory`, `--mcp`, `--version`
 
+## Who Makes It
+
+[Meridian Peak Digital Ltd](https://meridianpeakdigital.com/about/), a UK cloud security company (registered in England and Wales, number 17540544). The tool is free, including for commercial use. We earn money from written security audits, not from the tool.
+
+- What each result means and how to fix it: [fix guide](https://meridianpeakdigital.com/tools/meridian-lint/#fix-guide)
+- No install: the same secret hiding rules run in your browser in the [Log Sanitizer](https://meridianpeakdigital.com/tools/telemetry-sanitizer/)
+
 ## License & Key Files
 
 MIT — see [`LICENSE`](LICENSE). Key files: [`mcp_server.py`](mcp_server.py), [`meridian-lint/meridian-lint`](meridian-lint/meridian-lint), [`Dockerfile`](Dockerfile), [`server.json`](server.json), [`gemini-extension.json`](gemini-extension.json), [`SECURITY.md`](SECURITY.md), [`icon.png`](icon.png), [`.github/workflows/ci.yml`](.github/workflows/ci.yml).

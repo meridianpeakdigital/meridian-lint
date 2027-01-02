@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Rules that read the whole block: inbound or outbound, allow or deny, with or without a condition."""
+import json
 import os
 import pathlib
 import subprocess
-import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -31,6 +31,11 @@ CASES = [
     ("metric.tf", DOC % ("Allow", "cloudwatch:PutMetricData", ""), set()),
     ("all.tf", DOC % ("Allow", "*", ""), {"F-13"}),
     ("all_deny.tf", DOC % ("Deny", "*", ""), set()),
+    ("one_line.json", '{\n  "Statement": [{ "Effect": "Allow", "Action": "sts:AssumeRole*", "Resource": "*" }]\n}\n', {"F-07"}),
+    ("one_line_deny.json", '{ "Statement": [{ "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "*" }] }\n', set()),
+    ("one_line_two.json", '{ "Statement": [{ "Effect": "Deny", "Action": "*", "Resource": "*" },\n { "Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:GetObject", "Resource": "a" }] }\n', {"F-07"}),
+    ("one_line_sg.tf", 'resource "aws_security_group" "s" {\n  egress  { cidr_blocks = ["0.0.0.0/0"] }\n}\n', set()),
+    ("one_line_in.tf", 'resource "aws_security_group" "s" {\n  ingress { cidr_blocks = ["0.0.0.0/0"] }\n}\n', {"F-14"}),
     ("policy.json", '{"Statement": [{\n  "Effect": "Allow",\n  "Action": "*",\n  "Resource": "*"\n}]}\n', {"F-13"}),
 ]
 
@@ -44,6 +49,16 @@ def main() -> None:
             run = subprocess.run(["bash", str(CLI), "drift", str(f)], capture_output=True, text=True, env=env)
             got = {ln.split()[1] for ln in run.stdout.splitlines() if ln.startswith("[DRIFT]")}
             assert got == want and run.returncode == (1 if want else 0), (name, want, run.stdout, run.stderr)
+        # Very long files must stay quick. 2.9.3 took more than a minute on files like these.
+        policy = {"Statement": [{"Effect": "Allow", "Action": ["s3:Get*"], "Resource": [f"arn:aws:s3:::b{i}/*"]} for i in range(3000)]}
+        policy["Statement"].append({"Effect": "Allow", "Action": "*", "Resource": "*"})
+        rules = "ingress:\n" + "".join(f"  - port: {i}\n    cidrBlocks:\n      - 0.0.0.0/0\n" for i in range(3000))
+        for name, text, want in (("long.json", json.dumps(policy, indent=1), {"F-13"}), ("long.yaml", rules, {"F-14"})):
+            f = pathlib.Path(td) / name
+            f.write_text(text, encoding="utf-8")
+            run = subprocess.run(["bash", str(CLI), "drift", str(f)], capture_output=True, text=True, env=env, timeout=30)
+            assert {ln.split()[1] for ln in run.stdout.splitlines() if ln.startswith("[DRIFT]")} == want, (name, run.stdout[:300], run.stderr[:300])
+            f.unlink()
         # A planted module in the scanned folder must never be loaded.
         (pathlib.Path(td) / "mcp_server.py").write_text("raise SystemExit(99)\n")
         run = subprocess.run(["bash", str(CLI), "drift", "."], capture_output=True, text=True, env=env, cwd=td)

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.3 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.4 (Python stdlib only)."""
 
 import base64
+import bisect
 import json
 import re
 import sys
+from collections.abc import Iterator
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.3"
+SERVER_VERSION = "2.9.4"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -116,63 +118,95 @@ PATCH_RULES = [
 _OPEN_CIDR = re.compile(r"0\.0\.0\.0/0|(?<![\w:])::/0")
 _OUT = re.compile(r"egress|outbound|destination|\broutes?\b|_route\b|route_table|nat_gateway", re.I)
 _IN = re.compile(r"ingress|inbound|source_(?:ranges|address|cidr)|sourceRanges|authorized_(?:networks|ip)|public_access_cidrs|publicAccessCidrs|security_ips|allow(?:ed|list)|whitelist", re.I)
-_STMT = re.compile(r"""^\s*(?:-\s*)?["']?(?:effect|actions?|not_?actions?)["']?\s*[:=]""", re.I | re.M)
+_STMT = re.compile(r"""(?:^|[{,])\s*(?:-\s*)?["']?(?:effect|actions?|not_?actions?)["']?\s*[:=]""", re.I | re.M)
 
 
-def parents(lines: list[str], idx: int) -> list[tuple[str, str]]:
+class _Layout:
+    """Brackets and indents of one file, worked out once, so that a very long file stays quick to scan."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+        # Same length as the file, with ${...} blanked out so that its braces do not count.
+        raw = "\n".join(lines)
+        self.text = re.sub(r"\$\{[^{}]*\}", lambda m: " " * len(m.group(0)), raw)
+        self.first_brace = raw.find("{")
+        self.starts, at = [], 0
+        for ln in lines:
+            self.starts.append(at)
+            at += len(ln) + 1
+        self.marks: list[int] = []  # where each bracket is
+        self.inside: list[int] = []  # the innermost bracket still open after it, or -1
+        self.outer: dict[int, int] = {}
+        self.close: dict[int, int] = {}
+        stack: list[int] = []
+        for m in re.finditer(r"[{}\[\]]", self.text):
+            k = m.start()
+            if m.group(0) in "{[":
+                self.outer[k] = stack[-1] if stack else -1
+                stack.append(k)
+            elif stack:
+                self.close[stack.pop()] = k
+            self.marks.append(k)
+            self.inside.append(stack[-1] if stack else -1)
+        self.dash = [ln.lstrip().startswith("- ") for ln in lines]
+        self.blank = [not ln.strip() for ln in lines]
+        self.indent = []
+        for ln in lines:
+            m = re.match(r"(\s*)(-\s+)?", ln)
+            self.indent.append(len(m.group(1)) + (1 if m.group(2) else 0))
+
+
+_last: list[_Layout] = []
+
+
+def _layout(lines: list[str]) -> _Layout:
+    if not _last or _last[0].lines is not lines:
+        _last[:] = [_Layout(lines)]
+    return _last[0]
+
+
+def parents(lines: list[str], idx: int) -> Iterator[tuple[str, str]]:
     """(header, body) of each block around line idx, inner one first. Works for braces (HCL, JSON) and for YAML indents."""
-    out, depth, end = [], 0, idx
-    if any("{" in ln or "[" in ln for ln in lines[: idx + 1]) and not re.match(r"\s*(?:-\s+)?[\w.\"'-]+:(?:\s|$)", lines[idx]) or lines[idx].lstrip().startswith(('"', "'")) and "{" in "".join(lines[: idx + 1]):
-        for i in range(idx, -1, -1):
-            code = re.sub(r"\$\{[^{}]*\}", "", lines[i])
-            if i == idx:
-                code = code[: max(code.rfind("0.0.0.0/0"), code.rfind("*"), 0)]
-            for ch in reversed(code):
-                if ch in "}]":
-                    depth += 1
-                elif ch in "{[":
-                    depth -= 1
-                    if depth < 0:
-                        depth, need, end = 0, 1, i
-                        rest = lines[i][lines[i].rfind(ch) + 1:]
-                        for end in range(i, len(lines)):
-                            seg = re.sub(r"\$\{[^{}]*\}", "", rest if end == i else lines[end])
-                            need += sum(c in "{[" for c in seg) - sum(c in "}]" for c in seg)
-                            if need <= 0:
-                                break
-                        head = f"{lines[i - 1]} {lines[i]}" if i and lines[i - 1].rstrip().endswith((":", "=")) else lines[i]
-                        out.append((head, "\n".join(lines[i: end + 1])))
-        return out
+    line, lay = lines[idx], _layout(lines)
+    yaml_line = re.match(r"\s*(?:-\s+)?[\w.-]+:(?:\s|$)", line)
+    if 0 <= lay.first_brace < lay.starts[idx] + len(line) and not yaml_line:
+        text = lay.text
+        col = max(line.rfind("0.0.0.0/0"), line.rfind("*"), 0)
+        n = bisect.bisect_left(lay.marks, lay.starts[idx] + col)
+        at = lay.inside[n - 1] if n else -1
+        while at >= 0:
+            head = text[text.rfind("\n", 0, at) + 1: at]
+            if not head.strip():
+                k = at
+                while k > 0 and text[k - 1].isspace():
+                    k -= 1
+                head = text[text.rfind("\n", 0, k) + 1: k] if text[max(k - 1, 0):k] in (":", "=") else ""
+            yield re.split(r"[{\[,]", head)[-1], text[at: lay.close.get(at, len(text) - 1) + 1]
+            at = lay.outer[at]
+        return
 
-    def indent(s: str) -> int:
-        m = re.match(r"(\s*)(-\s+)?", s)
-        return len(m.group(1)) + (1 if m.group(2) else 0)
-
-    level, i = indent(lines[idx]), idx
-    if lines[idx].lstrip().startswith("- "):
-        level += 1
+    level, i = lay.indent[idx] + (1 if lay.dash[idx] else 0), idx
     while i >= 0 and level > 0:
-        if lines[i].strip() and indent(lines[i]) < level or (i == idx and lines[i].lstrip().startswith("- ")):
-            level = indent(lines[i])
+        if not lay.blank[i] and lay.indent[i] < level or (i == idx and lay.dash[i]):
+            level = lay.indent[i]
             end = i + 1
-            while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > level or (not lines[i].lstrip().startswith("- ") and lines[end].lstrip().startswith("- ") and indent(lines[end]) >= level)):
+            while end < len(lines) and (lay.blank[end] or lay.indent[end] > level or (not lay.dash[i] and lay.dash[end] and lay.indent[end] >= level)):
                 end += 1
-            out.append((lines[i], "\n".join(lines[i:end])))
+            yield lines[i], "\n".join(lines[i:end])
         i -= 1
-    return out
 
 
 def open_to_internet(lines: list[str], idx: int) -> bool | None:
     """True: an inbound rule lets in any address. False: outbound, a route or a deny rule. None: the text does not say."""
     line = lines[idx]
-    around = parents(lines, idx)
-    for head, body in around:
+    around = list(parents(lines, idx))
+    for _, body in around:
         if len(body) < 1500 and re.search(r"^\s*deny\s*\{", body, re.I | re.M) and not re.search(r"^\s*allow\s*\{", body, re.I | re.M):
             return False
     for head, body in [(line, line), *around]:
-        if re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:egress|outbound)|(?:rule_action|access|action)["']?\s*[:=]\s*["']?(?:deny|drop|reject|block)\b|^\s*deny\s*[{:]""", body if head is not line else line, re.I | re.M) and len(body) < 4000 and not re.search(r"^\s*(?:resource|module)\b.*security_group\"\s", head):
+        if len(body) < 4000 and re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:egress|outbound)|(?:rule_action|access|action)["']?\s*[:=]\s*["']?(?:deny|drop|reject|block)\b|^\s*deny\s*[{:]""", body if head is not line else line, re.I | re.M) and not re.search(r"^\s*(?:resource|module)\b.*security_group\"\s", head):
             return False
-        if re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:ingress|inbound)""", body, re.I) and len(body) < 2500:
+        if len(body) < 2500 and re.search(r"""(?:type|direction)["']?\s*[:=]\s*["']?(?:ingress|inbound)""", body, re.I):
             return True
         key = re.split(r"0\.0\.0\.0/0", head)[0]
         if _OUT.search(key):

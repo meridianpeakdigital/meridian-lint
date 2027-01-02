@@ -73,6 +73,6 @@ echo -e " nameserver routing lacks Anycast BGP optimization and proper DNSSEC tu
 echo -e ""
 echo -e " ${BOLD}[REMEDIATION RUNBOOK AVAILABLE]${NC}"
 echo -e " SKU: ${YELLOW}OAU-0075${NC} | Edge DNS Routing & Sub-50ms TTFB Architecture"
-echo -e " Direct Fix Runbook: ${BLUE}https://meridianpeakdigital.com/store/OAU-0075${NC}"
-echo -e " Full Architectural Audit: ${BLUE}https://meridianpeakdigital.com/audit${NC}"
+echo -e " Free tool page: ${BLUE}https://meridianpeakdigital.com/tools/dns-latency-auditor?ref=meridian-lint${NC}"
+echo -e " Written audit, with a sample report: ${BLUE}https://meridianpeakdigital.com/audit?ref=meridian-lint${NC}"
 echo -e "${BLUE}${BOLD}======================================================================${NC}\n"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.6 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.7 (Python stdlib only)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 from collections.abc import Iterator
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.6"
+SERVER_VERSION = "2.9.7"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -62,6 +62,30 @@ TOOLS = [{'name': 'meridian_scan_drift',
                   'additionalProperties': False},
   'annotations': RO}]
 
+# Keys known by their own shape, so they are hidden with no label beside them. The command-line tool uses this list too.
+# The website has the same list in src/data/sanitizeText.js; tests/password_cases.json checks all three.
+_NB = r"(?<![0-9A-Za-z])"
+BARE_KEYS = [
+    (re.compile(_NB + r"[sr]k_(?:live|test)_[0-9A-Za-z]{16,}"), "<REDACTED_STRIPE_KEY>"),
+    (re.compile(_NB + r"whsec_[0-9A-Za-z+/]{24,}={0,2}"), "<REDACTED_STRIPE_KEY>"),
+    (re.compile(_NB + r"sk-[0-9A-Za-z]{32,}"), "<REDACTED_API_KEY>"),
+    (re.compile(r"(?<=hooks\.slack\.com/)(?:services|workflows|triggers)/[0-9A-Za-z/_-]{20,}"), "<REDACTED_SLACK_URL>"),
+    (re.compile(_NB + r"xapp-\d-[0-9A-Za-z-]{20,}"), "<REDACTED_SLACK_TOKEN>"),
+    (re.compile(_NB + r"gl(?:pat|ptt|dt|rt|cbt|ft|soat|agent|imt|oas|ffct)-[0-9A-Za-z_-]{20,}(?:\.[0-9A-Za-z_]{2,}){0,2}"), "<REDACTED_GITLAB_TOKEN>"),
+    (re.compile(_NB + r"npm_[0-9A-Za-z]{36}(?![0-9A-Za-z])"), "<REDACTED_NPM_TOKEN>"),
+    (re.compile(_NB + r"ya29\.[0-9A-Za-z_-]{20,}"), "<REDACTED_GOOGLE_TOKEN>"),
+    (re.compile(_NB + r"1//0[0-9A-Za-z_-]{30,}"), "<REDACTED_GOOGLE_TOKEN>"),
+    (re.compile(_NB + r"GOCSPX-[0-9A-Za-z_-]{20,}"), "<REDACTED_GOOGLE_TOKEN>"),
+    (re.compile(_NB + r"eyJ[0-9A-Za-z_-]{8,}\.(?:eyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]*|[0-9A-Za-z_-]*\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+)"), "<REDACTED_JWT>"),
+    (re.compile(r"(?<=AccountKey=)[0-9A-Za-z+/]{40,}={0,2}"), "<REDACTED_AZURE_KEY>"),
+    (re.compile(r"(?<=[?&]sig=)[0-9A-Za-z%+/_-]{30,}=?"), "<REDACTED_AZURE_KEY>"),
+    (re.compile(_NB + r"SG\.[0-9A-Za-z_-]{20,24}\.[0-9A-Za-z_-]{40,46}"), "<REDACTED_API_KEY>"),
+    (re.compile(_NB + r"hf_[0-9A-Za-z]{34}(?![0-9A-Za-z])"), "<REDACTED_API_KEY>"),
+    (re.compile(_NB + r"do[opr]_v1_[0-9a-f]{64}"), "<REDACTED_API_KEY>"),
+    (re.compile(_NB + r"dckr_pat_[0-9A-Za-z_-]{20,}"), "<REDACTED_API_KEY>"),
+    (re.compile(_NB + r"pypi-AgE[0-9A-Za-z_-]{50,}"), "<REDACTED_API_KEY>"),
+    (re.compile(_NB + r"hv[sb]\.[0-9A-Za-z_-]{24,}"), "<REDACTED_API_KEY>"),
+]
 RAW_SECRET_PATTERNS = [
     (re.compile(r"\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
     (re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"), "<REDACTED_GITHUB_TOKEN>"),
@@ -69,13 +93,14 @@ RAW_SECRET_PATTERNS = [
     (re.compile(r"\bsk-ant-[0-9A-Za-z_-]{16,}\b"), "<REDACTED_ANTHROPIC_KEY>"),
     (re.compile(r"\bsk-(?:proj|svcacct|org)-[0-9A-Za-z_-]{16,}\b"), "<REDACTED_API_KEY>"),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"), "<REDACTED_SLACK_TOKEN>"),
+    *BARE_KEYS,
     (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer <REDACTED_BEARER_SECRET>"),
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "<REDACTED_GCP_KEY>"),
 ]
 MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?<![0-9A-Fa-f]{2}[:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![:-]?[0-9A-Fa-f])")
 # Private IPv6 only, as with private IPv4. ::/0 stays, because it shows that something is open to everyone.
 PRIVATE_V6_RE = re.compile(r"(?<![0-9A-Za-z:])(?:f[cd][0-9a-f]{2}|fe80)(?=[0-9a-f:]*::|(?::[0-9a-f]{1,4}){7})(?::[0-9a-f]{0,4}){2,7}(?![0-9A-Za-z])", re.I)
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RFC1918_RE = re.compile(
     r"\b(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
 )
@@ -96,27 +121,27 @@ WIPE_NEG_RE = re.compile(
 DRIFT_RULES = [
     ("DRIFT-IAM-001", "HIGH", re.compile(
         r'Action\W*:\W*\*|actions?\s*=\s*\[\s*["\']?\*["\']?|AssumeRole\*', re.I
-    ), "Replace wildcard IAM actions with explicit least-privilege verbs.", "/store/?domain=01"),
+    ), "Replace wildcard IAM actions with explicit least-privilege verbs."),
     ("DRIFT-S3-001", "HIGH", re.compile(
         r'acl\s*[:=]\s*["\']?public-read(?:-write)?["\']?', re.I
-    ), "Disable public bucket ACLs and enforce S3 Block Public Access.", "/store/?domain=13"),
+    ), "Disable public bucket ACLs and enforce S3 Block Public Access."),
     ("DRIFT-K8S-001", "CRITICAL", re.compile(
         r"privileged\s*[:=]\s*true|allowPrivilegeEscalation\s*[:=]\s*true|hostPath", re.I
-    ), "Drop privileged/hostPath flags and enforce Pod Security restricted.", "/store/?domain=09"),
+    ), "Drop privileged/hostPath flags and enforce Pod Security restricted."),
     ("DRIFT-NET-001", "MEDIUM", re.compile(r"0\.0\.0\.0/0"),
-     "Scope ingress CIDRs to explicit corporate or VPN ranges.", "/store/?domain=06"),
+     "Scope ingress CIDRs to explicit corporate or VPN ranges."),
 ]
 
 PATCH_RULES = [
     ("PATCH-TAG-001", "MEDIUM", re.compile(r":latest\b", re.I),
-     "Pin container images to immutable SHA-256 digests.", "/store/packs"),
+     "Pin container images to immutable SHA-256 digests."),
     ("PATCH-CVE-001", "CRITICAL", re.compile(r"openssl[\s:=_-]*1\.|log4j|xz-utils", re.I),
-     "Upgrade affected runtime/library and verify SBOM hashes.", "/tools/cve-edge-radar"),
+     "Upgrade affected runtime/library and verify SBOM hashes."),
     ("PATCH-EOL-001", "HIGH", re.compile(
         r"alpine:3\.1[0-8]\b|python:3\.[0-9]\b|node:(?:1[0-6]|18)\b", re.I
-    ), "Move off EOL base images to a supported LTS release.", "/tools/cve-edge-radar"),
+    ), "Move off EOL base images to a supported LTS release."),
     ("PATCH-SUPPLY-001", "HIGH", re.compile(r"curl[^|\n]+\|\s*(?:ba)?sh", re.I),
-     "Download, verify SHA-256/signature, then execute locally.", "/store/packs"),
+     "Download, verify SHA-256/signature, then execute locally."),
 ]
 
 
@@ -370,8 +395,8 @@ def verify_wipe(log_text: str) -> str:
 
 def _eval_rules(kind: str, snippet: str, rules: list) -> str:
     hits = [
-        f"- [{rid}] {sev}: {fix} (Guide: https://meridianpeakdigital.com{path}{'&' if '?' in path else '?'}ref=meridian-lint)"
-        for rid, sev, rx, fix, path in rules
+        f"- [{rid}] {sev}: {fix} (How to fix: https://meridianpeakdigital.com/tools/meridian-lint?ref=meridian-lint#{rid})"
+        for rid, sev, rx, fix in rules
         if rx.search(snippet)
     ]
     if not hits:

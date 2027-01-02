@@ -16,7 +16,7 @@ Inspect discovered tools, schemas, and the browser sandbox on [Glama](https://gl
 - `mcp_server.py` uses Python's standard library only (`base64`, `json`, `re`, `sys`) and makes **zero outbound network calls**.
 - Only the standalone CLI `dns` subcommand performs network calls (`dig` DNS queries and a `curl` TLS/TTFB timing check).
 - MCP tool annotations (`readOnlyHint: true`, `openWorldHint: false`) are advisory hints, not OS sandboxes — run untrusted input in Docker with `--network none`.
-- The open-source core works standalone with no login; findings include optional links to Meridian Peak Digital runbooks. See [`SECURITY.md`](SECURITY.md) for disclosure details.
+- The open-source core works standalone with no login; each finding links to a free fix guide on our website, and a scan with findings ends with one line about our paid written audit. See [`SECURITY.md`](SECURITY.md) for disclosure details.
 
 ## Tools
 
@@ -26,7 +26,7 @@ All four MCP tools are read-only, idempotent, and support protocol revisions `20
 | --- | --- | --- |
 | `meridian_scan_drift` | `snippet` (`string`) | Flags wildcard IAM actions, public S3 ACLs, privileged K8s/`hostPath` flags, and inbound rules open to `0.0.0.0/0` (outbound rules, routes and deny rules are left out). |
 | `meridian_analyze_patches` | `snippet` (`string`) | Flags `:latest` tags, risky packages (`openssl 1.`, `log4j`, `xz-utils`), EOL base images, and `curl \| sh` installs. |
-| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts labelled passwords (`password=`, `DB_PASSWORD`, JSON, YAML, URLs), private keys, cloud/GitHub/API/Slack/bearer tokens, base64-encoded secrets, emails, MAC addresses, and private IPv4 and IPv6 addresses. |
+| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts labelled passwords (`password=`, `DB_PASSWORD`, JSON, YAML, URLs), private keys, AWS, GitHub, GitLab, Stripe, OpenAI, Anthropic, Slack, Google, npm, Azure, JWT and bearer tokens (with or without a label), base64-encoded secrets, emails, MAC addresses, and private IPv4 and IPv6 addresses. |
 | `meridian_verify_wipe` | `log_text` (`string`) | Fail-closed validator for NIST SP 800-88 Rev. 2 / IEEE 2883 erasure logs. |
 
 ## Quick Start

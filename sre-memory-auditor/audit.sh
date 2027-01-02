@@ -17,7 +17,6 @@ fi
 ZOMBIE_COUNT=$(ps -eo state 2>/dev/null | grep -c "^Z" || true)
 echo -e "[+] Zombie / Defunct Tasks: ${ZOMBIE_COUNT}"
 echo -e "${YELLOW}--------------------------------------------------------------------------------${NC}"
-echo -e "Remediation SKU:   ${GREEN}EBP-1311 (£165 ex. VAT)${NC}"
-echo -e "Direct Funnel URL: ${CYAN}https://meridianpeakdigital.com/store/EBP-1311${NC}"
-echo -e "Forensic Audit:    ${CYAN}https://meridianpeakdigital.com/audit${NC}"
+echo -e "Free tool page:    ${CYAN}https://meridianpeakdigital.com/tools/arm-memory-auditor?ref=meridian-lint${NC}"
+echo -e "Written audit:     ${CYAN}https://meridianpeakdigital.com/audit?ref=meridian-lint${NC}"
 echo -e "${CYAN}================================================================================${NC}"

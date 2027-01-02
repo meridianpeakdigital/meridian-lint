@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.7 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.8 (Python stdlib only)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 from collections.abc import Iterator
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.7"
+SERVER_VERSION = "2.9.8"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -100,7 +100,8 @@ RAW_SECRET_PATTERNS = [
 MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?<![0-9A-Fa-f]{2}[:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![:-]?[0-9A-Fa-f])")
 # Private IPv6 only, as with private IPv4. ::/0 stays, because it shows that something is open to everyone.
 PRIVATE_V6_RE = re.compile(r"(?<![0-9A-Za-z:])(?:f[cd][0-9a-f]{2}|fe80)(?=[0-9a-f:]*::|(?::[0-9a-f]{1,4}){7})(?::[0-9a-f]{0,4}){2,7}(?![0-9A-Za-z])", re.I)
-EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# At most 64 characters back (the longest normal name), or once per run: quick on long lines, and joined addresses are all found.
+EMAIL_RE = re.compile(r"(?:(?<![A-Za-z0-9])[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{65,})@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])(?:@[A-Za-z0-9.-]+)*")
 RFC1918_RE = re.compile(
     r"\b(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
 )

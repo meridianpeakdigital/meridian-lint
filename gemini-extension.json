@@ -1,6 +1,6 @@
 {
   "name": "meridian-lint",
-  "version": "2.9.7",
+  "version": "2.9.8",
   "description": "Local stdio MCP server for IaC/IAM drift, patch risk, secret redaction, and NIST SP 800-88 wipe checks.",
   "mcpServers": {
     "meridian-lint": {
@@ -11,7 +11,7 @@
         "-i",
         "--network",
         "none",
-        "ghcr.io/meridianpeakdigital/lint:2.9.7",
+        "ghcr.io/meridianpeakdigital/lint:2.9.8",
         "--mcp"
       ]
     }

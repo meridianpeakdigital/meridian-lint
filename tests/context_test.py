@@ -81,6 +81,15 @@ def main() -> None:
         assert run.returncode == 0 and "REDACTED" in run.stdout, run.stderr
         left = [ln for ln in run.stdout.splitlines() if any(x in ln for x in ("hunter2", "12345678", "MIIabc", "Ym9iOmh1"))]
         assert not left, left
+        public = "peer 2001:db9:1:2::5 up"  # a public IPv6 address: the command line hides these as well
+        for raw, gone in [*cases["address_hide"], [public, "db9"]]:
+            (src / "one.log").write_text(raw + "\n")
+            run = subprocess.run(["bash", str(CLI), "sanitize", "--input", "one.log"], capture_output=True, text=True, env=env, cwd=src)
+            assert run.returncode == 0 and run.stdout.strip() and gone.lower() not in run.stdout.lower(), (raw, run.stdout, run.stderr)
+        same = "\n".join(cases["address_same"]) + "\n"
+        (src / "one.log").write_text(same)
+        run = subprocess.run(["bash", str(CLI), "sanitize", "--input", "one.log"], capture_output=True, text=True, env=env, cwd=src)
+        assert run.stdout == same, run.stdout
         run = subprocess.run(["bash", str(CLI), "collect", str(src), "--out", str(out)], capture_output=True, text=True, env=env, cwd=src)
         assert run.returncode == 0, run.stdout + run.stderr
         got = "".join(f.read_text("utf-8") for f in out.rglob("*") if f.is_file())

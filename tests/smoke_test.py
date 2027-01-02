@@ -83,6 +83,11 @@ def main() -> None:
         assert "hunter2" not in clean and "12345678" not in clean, clean
     for raw in cases["same"]:
         assert mcp_server.mask_passwords(raw) == (raw, 0), raw
+    for raw, gone in cases["address_hide"]:
+        assert gone.lower() not in mcp_server.sanitize_telemetry(raw).lower(), (raw, mcp_server.sanitize_telemetry(raw))
+    for raw in cases["address_same"]:
+        assert mcp_server.sanitize_telemetry(raw) == raw, (raw, mcp_server.sanitize_telemetry(raw))
+    assert "AIza" not in mcp_server.sanitize_telemetry(base64.b64encode(cases["address_hide"][0][0].encode()).decode())
     print("PASSWORDS_OK", len(cases["hide"]), len(cases["same"]))
     print("MCP_SMOKE_OK", expected, len(tools))
 

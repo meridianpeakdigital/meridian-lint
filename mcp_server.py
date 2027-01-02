@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.5 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.6 (Python stdlib only)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 from collections.abc import Iterator
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.5"
+SERVER_VERSION = "2.9.6"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -45,7 +45,7 @@ TOOLS = [{'name': 'meridian_scan_drift',
   'annotations': RO},
  {'name': 'meridian_sanitize_telemetry',
   'title': 'Redact Secrets',
-  'description': 'Redacts passwords, API/cloud/b64 keys, emails, RFC1918 IPs. Clean text.',
+  'description': 'Redacts passwords, API/cloud/b64 keys, emails, MACs, private IPs. Clean text.',
   'inputSchema': {'type': 'object',
                   'properties': {'text': {'type': 'string',
                                           'description': 'Logs/config.'}},
@@ -70,7 +70,11 @@ RAW_SECRET_PATTERNS = [
     (re.compile(r"\bsk-(?:proj|svcacct|org)-[0-9A-Za-z_-]{16,}\b"), "<REDACTED_API_KEY>"),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"), "<REDACTED_SLACK_TOKEN>"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer <REDACTED_BEARER_SECRET>"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "<REDACTED_GCP_KEY>"),
 ]
+MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?<![0-9A-Fa-f]{2}[:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![:-]?[0-9A-Fa-f])")
+# Private IPv6 only, as with private IPv4. ::/0 stays, because it shows that something is open to everyone.
+PRIVATE_V6_RE = re.compile(r"(?<![0-9A-Za-z:])(?:f[cd][0-9a-f]{2}|fe80)(?=[0-9a-f:]*::|(?::[0-9a-f]{1,4}){7})(?::[0-9a-f]{0,4}){2,7}(?![0-9A-Za-z])", re.I)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RFC1918_RE = re.compile(
     r"\b(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
@@ -347,6 +351,8 @@ def sanitize_telemetry(text: str) -> str:
     out, _ = mask_passwords(out)
     out = B64_RE.sub(_redact_b64, out)
     out = EMAIL_RE.sub("<REDACTED_EMAIL>", out)
+    out = MAC_RE.sub("<REDACTED_MAC>", out)
+    out = PRIVATE_V6_RE.sub("[INTERNAL_NET]", out)
     return RFC1918_RE.sub("[INTERNAL_NET]", out)
 
 

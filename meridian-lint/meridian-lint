@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.9.5"
+VERSION="2.9.6"
 OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
@@ -403,10 +403,15 @@ from pathlib import Path
 
 mode = sys.argv[1]
 scrubber_dir = os.environ.get("MPD_SCRUBBER_DIR", "")
+_own = False
 for cand in ([scrubber_dir] if scrubber_dir else []):
-    if cand and os.path.isfile(os.path.join(cand, "stream_b_scrubber.py")) and cand not in sys.path:
-        sys.path.insert(0, cand)
+    if cand and os.path.isfile(os.path.join(cand, "stream_b_scrubber.py")):
+        _own = True
+        if cand not in sys.path:
+            sys.path.insert(0, cand)
 try:
+    if not _own:  # never pick up a file of that name from elsewhere
+        raise ImportError
     from stream_b_scrubber import KV_SEC_RX, PHONE_RX, _is_phone, _skip_kv, find_pii_leaks, redact_two_pass
 except Exception:
     PEM_BLOCK_RX = re.compile(
@@ -477,13 +482,32 @@ except Exception:
         if any(not _skip_kv(x.group(3)) for x in KV_SEC_RX.finditer(text)):leaks.append("UNREDACTED_SECRET_KV")
         return leaks
 
-from mcp_server import _PEM_RE as PEM_RX, mask_passwords
+from mcp_server import _PEM_RE as PEM_RX, MAC_RE, mask_passwords
 _BEARER_RX = re.compile(r"Bearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._])[A-Za-z0-9._~+/=-]{8,}")
 
+_GOOGLE_RX = re.compile(r"AIza[0-9A-Za-z_-]{35}")
+_V6_RX = re.compile(r"(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:]*[0-9])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![0-9A-Za-z:])")
+
+def _v6(m):
+    """Any real IPv6 address becomes a stable alias. Clock times, ::1 and ::/0 stay."""
+    s = m.group(0)
+    try:
+        ip = ipaddress.IPv6Address(s)
+    except ValueError:
+        return s
+    if not ip.is_private and s.count(":") < 3:
+        return s
+    return ("net6-" if ip.is_private else "pubip6-") + hashlib.sha256(ip.compressed.encode()).hexdigest()[:8]
+
 def _mask(text, found=None):
+    text, g = _GOOGLE_RX.subn("[REDACTED_SECRET]", text)
+    text, c = MAC_RE.subn("[REDACTED_MAC]", text)
+    g += c
+    before, text = text, _V6_RX.sub(_v6, text)
+    g += sum(a != b for a, b in zip(before.split("\n"), text.split("\n")))
     text, n = mask_passwords(text, "[REDACTED_SECRET]", found)
     text, b = _BEARER_RX.subn("Bearer [REDACTED_SECRET]", text)
-    return text, n + b
+    return text, n + b + g
 
 _B64_TOK_RX = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
 _B64_SEC_RAW_RX = re.compile(
@@ -492,7 +516,7 @@ _B64_SEC_RAW_RX = re.compile(
     r"|\b(?:gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b"
     r"|\bsk-(?:live|test|ant|proj|svcacct|org)-[0-9A-Za-z_-]{16,}\b"
     r"|\bxox[baprs]-[0-9A-Za-z-]{16,}\b"
-    r"|Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|AIza[0-9A-Za-z_-]{35}"
 )
 
 def _redact_b64_secrets(text: str) -> tuple[str, int]:

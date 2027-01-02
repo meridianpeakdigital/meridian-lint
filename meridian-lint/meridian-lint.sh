@@ -7,7 +7,7 @@ if [ -z "$TARGET" ]; then
     exit 1
 fi
 
-echo "[i] Meridian Peak Digital Ltd - Infrastructure Linter v2.9.4"
+echo "[i] Meridian Peak Digital Ltd - Infrastructure Linter v2.9.5"
 echo "[i] Scanning: $TARGET"
 echo "--------------------------------------------------------"
 

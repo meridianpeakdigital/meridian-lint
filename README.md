@@ -26,7 +26,7 @@ All four MCP tools are read-only, idempotent, and support protocol revisions `20
 | --- | --- | --- |
 | `meridian_scan_drift` | `snippet` (`string`) | Flags wildcard IAM actions, public S3 ACLs, privileged K8s/`hostPath` flags, and inbound rules open to `0.0.0.0/0` (outbound rules, routes and deny rules are left out). |
 | `meridian_analyze_patches` | `snippet` (`string`) | Flags `:latest` tags, risky packages (`openssl 1.`, `log4j`, `xz-utils`), EOL base images, and `curl \| sh` installs. |
-| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts cloud/GitHub/API/Slack/bearer tokens, base64-encoded secrets, emails, and RFC 1918 private IPs. |
+| `meridian_sanitize_telemetry` | `text` (`string`) | Redacts labelled passwords (`password=`, `DB_PASSWORD`, JSON, YAML, URLs), private keys, cloud/GitHub/API/Slack/bearer tokens, base64-encoded secrets, emails, and RFC 1918 private IPs. |
 | `meridian_verify_wipe` | `log_text` (`string`) | Fail-closed validator for NIST SP 800-88 Rev. 2 / IEEE 2883 erasure logs. |
 
 ## Quick Start

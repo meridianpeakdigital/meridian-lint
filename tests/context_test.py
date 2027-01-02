@@ -68,6 +68,24 @@ def main() -> None:
         f.write_text('password = "hunter2hunter2"\na@b.io 10.0.1.5\n')
         run = subprocess.run(["bash", str(CLI), "secret", "--input", str(f)], capture_output=True, text=True, env=env)
         assert run.returncode == 0 and not any(x in run.stdout for x in ("hunter2", "a@b.io", "10.0.1.5")), run.stderr
+        # Each password case on its own, then a folder: nothing may be left, and references must survive.
+        cases = json.loads((ROOT / "tests" / "password_cases.json").read_text("utf-8"))
+        src, out = pathlib.Path(td) / "src", pathlib.Path(td) / "out"
+        src.mkdir()
+        (src / "json.py").write_text("raise SystemExit(98)\n")
+        (src / "all.log").write_text("\n".join(raw for raw, _ in cases["hide"]) + "\n", encoding="utf-8")
+        (src / "main.tf").write_text('a = var.db_password\npassword = var.db_password\nDB_PASSWORD = "hunter2secret"\nnote = "hunter2secret"\n')
+        (src / ".env").write_text("DB_PASSWORD=zebra4242zebra\n")
+        (src / "x.yaml").write_text("seen: zebra4242zebra\n")
+        run = subprocess.run(["bash", str(CLI), "sanitize", "--input", "all.log"], capture_output=True, text=True, env=env, cwd=src)
+        assert run.returncode == 0 and "REDACTED" in run.stdout, run.stderr
+        left = [ln for ln in run.stdout.splitlines() if any(x in ln for x in ("hunter2", "12345678", "MIIabc", "Ym9iOmh1"))]
+        assert not left, left
+        run = subprocess.run(["bash", str(CLI), "collect", str(src), "--out", str(out)], capture_output=True, text=True, env=env, cwd=src)
+        assert run.returncode == 0, run.stdout + run.stderr
+        got = "".join(f.read_text("utf-8") for f in out.rglob("*") if f.is_file())
+        assert not any(x in got for x in ("hunter2", "zebra4242", "MIIabc")), got
+        assert "password = var.db_password" in got, got
     print("CONTEXT_OK", len(CASES))
 
 

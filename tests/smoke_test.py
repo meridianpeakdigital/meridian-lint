@@ -67,6 +67,23 @@ def main() -> None:
     assert "[FAIL]" in res[7]["content"][0]["text"]
     assert "REDACTED_AWS_KEY" in res[8]["content"][0]["text"]
     assert res[9].get("isError") is True
+    # Passwords: every case must come out exactly as written, and a second run must change nothing.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT))
+    import mcp_server
+    cases = json.loads((ROOT / "tests" / "password_cases.json").read_text("utf-8"))
+    for raw, want in cases["hide"]:
+        if "PRIVATE KEY" in raw:
+            assert "MIIabc" not in mcp_server.sanitize_telemetry(raw)
+            continue
+        got, n = mcp_server.mask_passwords(raw)
+        assert got == want and n, (raw, got, want)
+        assert mcp_server.mask_passwords(got)[0] == got, got
+        clean = mcp_server.sanitize_telemetry(raw)
+        assert "hunter2" not in clean and "12345678" not in clean, clean
+    for raw in cases["same"]:
+        assert mcp_server.mask_passwords(raw) == (raw, 0), raw
+    print("PASSWORDS_OK", len(cases["hide"]), len(cases["same"]))
     print("MCP_SMOKE_OK", expected, len(tools))
 
 

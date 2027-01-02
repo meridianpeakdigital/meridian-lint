@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION="2.9.4"
+VERSION="2.9.5"
 OCI_IMAGE="ghcr.io/meridianpeakdigital/lint:latest"
 _ML_SRC="${BASH_SOURCE[0]}"
 while [ -L "$_ML_SRC" ]; do
@@ -394,7 +394,10 @@ PYEOF
 }
 
 _scrub_py_helper() {
-  python3 - "$@" << 'PYEOF'
+  MPD_LINT_DIR="$BASE_DIR" python3 - "$@" << 'PYEOF'
+import os, sys
+sys.path[0] = os.environ["MPD_LINT_DIR"]  # our own folder, never the folder being cleaned
+sys.dont_write_bytecode = True
 import hashlib, ipaddress, json, math, os, re, sys, tarfile, zipfile
 from pathlib import Path
 
@@ -474,6 +477,14 @@ except Exception:
         if any(not _skip_kv(x.group(3)) for x in KV_SEC_RX.finditer(text)):leaks.append("UNREDACTED_SECRET_KV")
         return leaks
 
+from mcp_server import _PEM_RE as PEM_RX, mask_passwords
+_BEARER_RX = re.compile(r"Bearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._])[A-Za-z0-9._~+/=-]{8,}")
+
+def _mask(text, found=None):
+    text, n = mask_passwords(text, "[REDACTED_SECRET]", found)
+    text, b = _BEARER_RX.subn("Bearer [REDACTED_SECRET]", text)
+    return text, n + b
+
 _B64_TOK_RX = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
 _B64_SEC_RAW_RX = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
@@ -508,7 +519,9 @@ COLLECT_EXT = {".tf", ".tfvars", ".hcl", ".json", ".yaml", ".yml", ".conf", ".se
 if mode == "secret":
     infile, outfile = sys.argv[2], sys.argv[3]
     raw = Path(infile).read_text(encoding="utf-8", errors="ignore")
+    raw, _pw_n = _mask(PEM_RX.sub("[REDACTED_PRIVATE_KEY]", raw))
     raw_b64, _b64_n = _redact_b64_secrets(raw)
+    _b64_n += _pw_n
     clean, counts = redact_two_pass(raw_b64, {})
     counts["cred"] = counts.get("cred", 0) + _b64_n
     leaks = find_pii_leaks(clean)
@@ -533,13 +546,17 @@ for root, dirs, files in os.walk(src):
         if fn.startswith(".env") or fp.suffix.lower()==".env":
             _e=fp.read_text(encoding="utf-8",errors="ignore")
             [sv.add(k.group(3)) for k in KV_SEC_RX.finditer(_e) if len(k.group(3))>=8 and not _skip_kv(k.group(3))]
+            _f=[];_mask(_e,_f);sv.update(x for x in _f if len(x)>=8 and re.search(r"\d",x))
             continue
         if fp.suffix.lower() not in COLLECT_EXT and fn != "Dockerfile":
             continue
         rel = fp.relative_to(src).as_posix()
         raw = fp.read_text(encoding="utf-8", errors="ignore")
         [sv.add(k.group(3)) for k in KV_SEC_RX.finditer(raw) if len(k.group(3))>=8 and not _skip_kv(k.group(3))]
+        _f=[];raw, _pw_n = _mask(PEM_RX.sub("[REDACTED_PRIVATE_KEY]", raw), _f)
+        sv.update(x for x in _f if len(x)>=8 and re.search(r"\d",x))
         raw_b64, _b64_n = _redact_b64_secrets(raw)
+        _b64_n += _pw_n
         clean, cnt = redact_two_pass(raw_b64, alias_map)
         cnt["cred"] = cnt.get("cred", 0) + _b64_n
         for k, v in cnt.items():

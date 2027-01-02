@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Zero-egress stdio MCP server for meridian-lint v2.9.4 (Python stdlib only)."""
+"""Zero-egress stdio MCP server for meridian-lint v2.9.5 (Python stdlib only)."""
+
+from __future__ import annotations
 
 import base64
 import bisect
@@ -9,7 +11,7 @@ import sys
 from collections.abc import Iterator
 
 SERVER_NAME = "com.meridianpeakdigital/meridian-lint"
-SERVER_VERSION = "2.9.4"
+SERVER_VERSION = "2.9.5"
 PROTOCOL_VERSION = "2025-11-25"
 PROTOS=("2024-11-05","2025-03-26","2025-06-18","2025-11-25")
 INSTRUCTIONS = (
@@ -43,7 +45,7 @@ TOOLS = [{'name': 'meridian_scan_drift',
   'annotations': RO},
  {'name': 'meridian_sanitize_telemetry',
   'title': 'Redact Secrets',
-  'description': 'Redacts API/cloud/b64 keys, emails, RFC1918 IPs. Clean text.',
+  'description': 'Redacts passwords, API/cloud/b64 keys, emails, RFC1918 IPs. Clean text.',
   'inputSchema': {'type': 'object',
                   'properties': {'text': {'type': 'string',
                                           'description': 'Logs/config.'}},
@@ -267,10 +269,82 @@ def _redact_b64(match: re.Match[str]) -> str:
     return tok
 
 
+# Passwords: a name such as password, DB_PASSWORD, clientSecret or api_key, then its value. The command-line tool uses this too.
+_PW_NAME = (
+    r"(?:password|passwd|passphrase|passcode|secret(?:[_-]?key)?|(?<!jsonweb)token|api[_-]?key|access[_-]?key|private[_-]?key"
+    r"""|(?<![A-Za-z])(?:pwd|pass(?=["']?[ \t]*=|["'])))"""
+)
+_PW_VALUE = (
+    r"""\$\{[^}\s]*\}(?=[\s,;"']|$)|\\"[^\n]*?\\"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\[[^\]\s][^\]\n]*\]"""
+    r"""|(?!\{+(?:["'\s}]|$)|\$\(|\$\{\{|!(?:Ref|GetAtt|Sub|ImportValue|Select|Join|FindInMap|Split|If)\s|\[(?:\s|$)|[|>][-+0-9]*[ \t]*(?:\n|$))(?:(?![,;&][\w.-]{1,40}[=:]|[,;]["'{]|[,;})\]"'\\]{1,4}(?:[\s,;]|$))\S)+"""
+)
+_PW_KEEP = re.compile(r"(?:<REDACTED_\w+>|\[REDACTED\w*\]|\$\{[^}]*\}|[\^~]?\d+\.\d+\.\d+|true|false|null|none|undefined|required|optional|enabled|disabled)", re.I)
+_PW_REF = re.compile(
+    r"\$[A-Z_][A-Z0-9_]*|(?:var|local|module|data|each|self|env|os|process\.env|random_password|(?:aws|google|azurerm)_[a-z_]+)"
+    r"""\.[A-Za-z_][\w.\[\]"'*()-]*"""
+)
+_PW_KV_RE = re.compile(rf"""({_PW_NAME}(?:\\?["'])?[ \t]*(?:=>|:=|={{1,3}}|:)[ \t]*)({_PW_VALUE})""", re.I)
+_PW_OPT_RE = re.compile(rf"(--[\w-]{{0,40}}?{_PW_NAME}[ \t]+)(?!-)({_PW_VALUE})", re.I)
+_PW_BLOCK_RE = re.compile(rf"""^([ \t]*)([^\n]*?{_PW_NAME}["']?[ \t]*:[ \t]*[|>][-+0-9]*[ \t]*\n)((?:\1[ \t]+[^\n]*(?:\n|\Z))+)""", re.I | re.M)
+_PW_URL_RE = re.compile(r"""(://[^\s:/@"']*:)([^\s/?#"']+)@""")
+_PW_AUTH_RE = re.compile(r"""(Authorization["']?[ \t]*[:=][ \t]*["']?Basic[ \t]+)[A-Za-z0-9+/_-]+=*""", re.I)
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)")
+
+
+def mask_passwords(text: str, token: str = "<REDACTED_SECRET>", found: list[str] | None = None) -> tuple[str, int]:
+    """Hides the value, keeps the name. Leaves empty values, references such as var.db_password, and words such as true."""
+    hits = 0
+
+    def note(value: str) -> None:
+        nonlocal hits
+        hits += 1
+        if found is not None:
+            found.append(value)
+
+    def kv(m: re.Match[str]) -> str:
+        head, val = m.group(1), m.group(2)
+        q = next((x for x in ('\\"', '"', "'") if val.startswith(x)), "")
+        inner = val[len(q):-len(q)] if q and len(val) >= 2 * len(q) and val.endswith(q) else val
+        if not inner or _PW_KEEP.fullmatch(inner) or (not q and _PW_REF.fullmatch(inner)):
+            return m.group(0)
+        note(inner)
+        if inner != val:
+            return head + q + token + q
+        if val[0] == "[" and val[-1] == "]":
+            return f'{head}["{token}"]'
+        # A bare number after a quoted name is JSON: keep the file readable.
+        return f'{head}"{token}"' if re.search(r'"\s*:\s*$', head) and val.isdigit() else head + token
+
+    def block(m: re.Match[str]) -> str:
+        if token in m.group(3):
+            return m.group(0)
+        note(m.group(3).strip())
+        return f"{m.group(1)}{m.group(2)}{m.group(1)}  {token}\n"
+
+    def url(m: re.Match[str]) -> str:
+        if _PW_KEEP.fullmatch(m.group(2)):
+            return m.group(0)
+        note(m.group(2))
+        return m.group(1) + token + "@"
+
+    def auth(m: re.Match[str]) -> str:
+        nonlocal hits
+        hits += 1
+        return m.group(1) + token
+
+    text = _PW_AUTH_RE.sub(auth, text)
+    text = _PW_URL_RE.sub(url, text)
+    text = _PW_BLOCK_RE.sub(block, text)
+    text = _PW_KV_RE.sub(kv, text)
+    text = _PW_OPT_RE.sub(kv, text)
+    return text, hits
+
+
 def sanitize_telemetry(text: str) -> str:
-    out = text
+    out = _PEM_RE.sub("<REDACTED_PRIVATE_KEY>", text)
     for rx, repl in RAW_SECRET_PATTERNS:
         out = rx.sub(repl, out)
+    out, _ = mask_passwords(out)
     out = B64_RE.sub(_redact_b64, out)
     out = EMAIL_RE.sub("<REDACTED_EMAIL>", out)
     return RFC1918_RE.sub("[INTERNAL_NET]", out)

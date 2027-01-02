@@ -22,11 +22,8 @@ jobs:
           ! grep -rn "BUSINESS (local)" --exclude-dir=.git --exclude-dir=.github .
       - name: Run MCP server and redaction smoke tests
         run: python3 tests/smoke_test.py && python3 tests/context_test.py
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"
       - name: Run the same tests on Python 3.9, the version that comes with Apple's tools
-        run: python3 tests/smoke_test.py && python3 tests/context_test.py
+        run: docker run --rm -v "$PWD:/src:ro" -w /src python:3.9-slim sh -c "python3 tests/smoke_test.py && python3 tests/context_test.py"
       - name: Build and smoke-test offline container
         run: |
           docker build -t meridian-lint:ci .
